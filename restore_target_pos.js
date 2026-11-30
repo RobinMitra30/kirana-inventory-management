@@ -11,7 +11,7 @@ const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 async function executeRestoration() {
   console.log("=== STARTING PURCHASE ORDERS RESTORATION ===");
   
-  await signInWithEmailAndPassword(auth, 'temp_auditor_3@system.local', 'TemporaryPassword123!');
+  await signInWithEmailAndPassword(auth, process.env.KIRANA_SCRIPT_EMAIL || (() => { throw new Error("Missing KIRANA_SCRIPT_EMAIL"); })(), process.env.KIRANA_SCRIPT_PASSWORD || (() => { throw new Error("Missing KIRANA_SCRIPT_PASSWORD"); })());
   console.log("Authenticated with Firestore successfully.");
 
   const now = new Date().toISOString();

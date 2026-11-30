@@ -8,6 +8,10 @@ import { getFirestore as getAdminFirestore } from "firebase-admin/firestore";
 import { GoogleGenAI } from "@google/genai";
 import { computeRetailInventoryRows } from "./src/utils/inventory";
 import { Product, Stock, StockMovement, PurchaseOrder, GRN } from "./src/types";
+import { loadConfig } from "./src/server/config/env";
+
+// Load and validate configuration on startup (fail-fast)
+const config = loadConfig();
 
 // Use Firebase Client SDK for legacy manual user creation helper.
 import { initializeApp, getApps } from "firebase/app";
@@ -43,9 +47,9 @@ process.on('uncaughtException', (error) => {
 const initializeAdminSdk = () => {
   if (admin.apps.length > 0) return true;
   
-  const projectId = process.env.FIREBASE_PROJECT_ID;
-  const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
-  const privateKey = process.env.FIREBASE_PRIVATE_KEY;
+  const projectId = config.firebaseProjectId;
+  const clientEmail = config.firebaseClientEmail;
+  const privateKey = config.firebasePrivateKey;
 
   if (projectId && clientEmail && privateKey) {
     try {
@@ -53,7 +57,7 @@ const initializeAdminSdk = () => {
         credential: admin.credential.cert({
           projectId,
           clientEmail,
-          privateKey: privateKey.replace(/\\n/g, '\n'),
+          privateKey,
         }),
       });
       console.log("Firebase Admin SDK initialized successfully.");
@@ -68,7 +72,7 @@ const initializeAdminSdk = () => {
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = config.port;
 
   app.use(cors());
   app.use(express.json({ limit: "50mb" }));
@@ -252,11 +256,81 @@ async function startServer() {
     }
   });
 
-  // Health check endpoint
-  app.get("/api/health", (req, res) => {
+  // App version extraction
+  let appVersion = "1.0.0";
+  try {
+    const pkgPath = path.join(process.cwd(), "package.json");
+    if (fs.existsSync(pkgPath)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
+      if (pkg.version) appVersion = pkg.version;
+    }
+  } catch (e) {
+    // ignore
+  }
+
+  // Liveness check endpoint
+  app.get("/api/health/live", (_req, res) => {
+    return res.status(200).json({
+      status: "alive",
+      service: "KiranaReorderAgent",
+      version: appVersion,
+      timestamp: new Date().toISOString()
+    });
+  });
+
+  // Readiness check endpoint
+  app.get("/api/health/ready", async (_req, res) => {
+    const timestamp = new Date().toISOString();
+    const isProd = process.env.NODE_ENV === "production";
+
+    if (admin.apps.length === 0) {
+      if (isProd) {
+        return res.status(503).json({
+          status: "not_ready",
+          service: "KiranaReorderAgent",
+          checks: { firebase: "unavailable" },
+          timestamp
+        });
+      } else {
+        return res.status(200).json({
+          status: "ready",
+          service: "KiranaReorderAgent",
+          checks: { firebase: "ok_client_mode" },
+          timestamp
+        });
+      }
+    }
+
+    try {
+      const checkPromise = admin.firestore().listCollections();
+      const timeoutPromise = new Promise((_, reject) => 
+        setTimeout(() => reject(new Error("Firebase readiness timeout")), 2500)
+      );
+
+      await Promise.race([checkPromise, timeoutPromise]);
+
+      return res.status(200).json({
+        status: "ready",
+        service: "KiranaReorderAgent",
+        checks: { firebase: "ok" },
+        timestamp
+      });
+    } catch (err: any) {
+      return res.status(503).json({
+        status: "not_ready",
+        service: "KiranaReorderAgent",
+        checks: { firebase: "unavailable" },
+        timestamp
+      });
+    }
+  });
+
+  // Legacy health check endpoint
+  app.get("/api/health", (_req, res) => {
     return res.status(200).json({
       status: "ok",
       service: "KiranaReorderAgent",
+      version: appVersion,
       timestamp: new Date().toISOString(),
       environment: process.env.NODE_ENV || "development"
     });
@@ -427,7 +501,7 @@ async function startServer() {
         return res.status(400).json({ error: "Missing message parameter" });
       }
 
-      if (!process.env.GEMINI_API_KEY) {
+      if (!config.geminiApiKey) {
         return res.status(503).json({
           error: "AI Assistant is currently unavailable because GEMINI_API_KEY is not configured in Secrets.",
           isUnavailable: true
@@ -556,7 +630,7 @@ async function startServer() {
       };
 
       const ai = new GoogleGenAI({
-        apiKey: process.env.GEMINI_API_KEY,
+        apiKey: config.geminiApiKey,
         httpOptions: {
           headers: { 'User-Agent': 'aistudio-build' }
         }
@@ -637,9 +711,38 @@ ${JSON.stringify(shopContext, null, 2)}`;
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
   });
+
+  let isShuttingDown = false;
+  const gracefulShutdown = (signal: string) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`Received ${signal}. Starting graceful shutdown...`);
+
+    server.close(async () => {
+      console.log("HTTP server closed.");
+      try {
+        if (admin.apps.length > 0) {
+          await Promise.all(admin.apps.map(app => app.delete()));
+          console.log("Firebase Admin apps closed.");
+        }
+      } catch (err) {
+        console.error("Error closing Firebase Admin apps:", err);
+      }
+      console.log("Graceful shutdown complete.");
+      process.exit(0);
+    });
+
+    setTimeout(() => {
+      console.error("Could not close connections in time, forcefully shutting down");
+      process.exit(1);
+    }, 10000);
+  };
+
+  process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+  process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 }
 
 startServer();

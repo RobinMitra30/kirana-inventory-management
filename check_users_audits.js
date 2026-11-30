@@ -8,8 +8,8 @@ const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 
-const email = "temp_auditor_3@system.local";
-const password = "TemporaryPassword123!";
+const email = process.env.KIRANA_SCRIPT_EMAIL; if (!email) throw new Error("Missing KIRANA_SCRIPT_EMAIL environment variable");
+const password = process.env.KIRANA_SCRIPT_PASSWORD; if (!password) throw new Error("Missing KIRANA_SCRIPT_PASSWORD environment variable");
 
 async function run() {
   try {

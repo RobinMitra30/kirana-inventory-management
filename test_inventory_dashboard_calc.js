@@ -96,7 +96,7 @@ function calculateHistoricalStock(productId, projectId, movements, standardPrice
 }
 
 async function run() {
-  await signInWithEmailAndPassword(auth, "temp_auditor_3@system.local", "TemporaryPassword123!");
+  await signInWithEmailAndPassword(auth, process.env.KIRANA_SCRIPT_EMAIL || (() => { throw new Error("Missing KIRANA_SCRIPT_EMAIL"); })(), process.env.KIRANA_SCRIPT_PASSWORD || (() => { throw new Error("Missing KIRANA_SCRIPT_PASSWORD"); })());
 
   const prodSnap = await getDocs(collection(db, 'products'));
   const movSnap = await getDocs(collection(db, 'stockMovements'));

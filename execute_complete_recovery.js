@@ -31,7 +31,7 @@ async function commitInBatches(collectionName, items) {
 
 async function run() {
   console.log("Signing in with admin credentials...");
-  await signInWithEmailAndPassword(auth, "temp_auditor_3@system.local", "TemporaryPassword123!");
+  await signInWithEmailAndPassword(auth, process.env.KIRANA_SCRIPT_EMAIL || (() => { throw new Error("Missing KIRANA_SCRIPT_EMAIL"); })(), process.env.KIRANA_SCRIPT_PASSWORD || (() => { throw new Error("Missing KIRANA_SCRIPT_PASSWORD"); })());
   console.log("Authenticated as ADMIN successfully.\n");
 
   const products = JSON.parse(fs.readFileSync('final_products_to_restore.json', 'utf8'));

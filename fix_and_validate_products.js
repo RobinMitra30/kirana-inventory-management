@@ -9,7 +9,7 @@ const auth = getAuth(app);
 const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 
 async function validateProductsAndPOs() {
-  await signInWithEmailAndPassword(auth, "temp_auditor_3@system.local", "TemporaryPassword123!");
+  await signInWithEmailAndPassword(auth, process.env.KIRANA_SCRIPT_EMAIL || (() => { throw new Error("Missing KIRANA_SCRIPT_EMAIL"); })(), process.env.KIRANA_SCRIPT_PASSWORD || (() => { throw new Error("Missing KIRANA_SCRIPT_PASSWORD"); })());
   
   const productSnap = await getDocs(collection(db, "products"));
   const productIds = new Set();

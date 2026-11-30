@@ -10,7 +10,7 @@ const auth = getAuth(app);
 const defaultDb = getFirestore(app);
 
 async function run() {
-  await signInWithEmailAndPassword(auth, "temp_auditor_3@system.local", "TemporaryPassword123!");
+  await signInWithEmailAndPassword(auth, process.env.KIRANA_SCRIPT_EMAIL || (() => { throw new Error("Missing KIRANA_SCRIPT_EMAIL"); })(), process.env.KIRANA_SCRIPT_PASSWORD || (() => { throw new Error("Missing KIRANA_SCRIPT_PASSWORD"); })());
 
   console.log("=== CHECKING (default) FIRESTORE DATABASE ===");
   try {

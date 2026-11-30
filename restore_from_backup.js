@@ -127,7 +127,7 @@ async function main() {
   const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 
   console.log('Authenticating as ADMIN...');
-  const userCredential = await signInWithEmailAndPassword(auth, 'temp_auditor_3@system.local', 'TemporaryPassword123!');
+  const userCredential = await signInWithEmailAndPassword(auth, process.env.KIRANA_SCRIPT_EMAIL || (() => { throw new Error("Missing KIRANA_SCRIPT_EMAIL"); })(), process.env.KIRANA_SCRIPT_PASSWORD || (() => { throw new Error("Missing KIRANA_SCRIPT_PASSWORD"); })());
   console.log(`Authenticated as ADMIN (${userCredential.user.email}).\n`);
 
   const startTime = Date.now();

@@ -26,7 +26,7 @@ async function runRemainingRestoreAndReconciliation() {
   console.log("STARTING REMAINING DATA RESTORE & RECONCILIATION");
   console.log("==================================================");
 
-  await signInWithEmailAndPassword(auth, "temp_auditor_3@system.local", "TemporaryPassword123!");
+  await signInWithEmailAndPassword(auth, process.env.KIRANA_SCRIPT_EMAIL || (() => { throw new Error("Missing KIRANA_SCRIPT_EMAIL"); })(), process.env.KIRANA_SCRIPT_PASSWORD || (() => { throw new Error("Missing KIRANA_SCRIPT_PASSWORD"); })());
   console.log("Authenticated as auditor.");
 
   const backupDocRef = doc(db, "systemBackups", "backup_2026-09-30T13-36-44-769Z_5ai23");

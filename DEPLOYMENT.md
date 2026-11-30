@@ -41,15 +41,20 @@ npm start
 The server runs on port 3000 by default, serving both static frontend assets and secure Express API routes (`/api/*`).
 
 ## 7. Health Check Verification
-Verify server readiness by accessing:
-`GET /api/health`
-Expected response:
+Verify server liveness and dependency readiness:
+- Liveness: `GET /api/health/live`
+- Readiness: `GET /api/health/ready`
+- Legacy compatibility: `GET /api/health`
+
+Expected readiness response:
 ```json
 {
-  "status": "ok",
+  "status": "ready",
   "service": "KiranaReorderAgent",
-  "timestamp": "...",
-  "environment": "production"
+  "checks": {
+    "firebase": "ok"
+  },
+  "timestamp": "..."
 }
 ```
 
