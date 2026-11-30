@@ -1,0 +1,256 @@
+[
+  {
+    "id": "0e6Z0th4UfqShi93Ycg6",
+    "userEmail": "prabhatstructuremakerscom@system.local",
+    "reason": "distance jayda hona k karan freight charge 50 rs jayada lag raha h ",
+    "userId": "C18PyAhtN1UETUZ13Sw3E9wCqPg2",
+    "action": "PRICE_VERIFICATION_APPROVED",
+    "timestamp": {
+      "type": "firestore/timestamp/1.0",
+      "seconds": 1788419540,
+      "nanoseconds": 153000000
+    },
+    "userName": "Prabhat Yadav",
+    "highestPercentageIncrease": 33.33333333333333,
+    "poNumber": "PO-2026-101",
+    "flaggedItems": [
+      {
+        "previousPrice": 150,
+        "percentageIncrease": 33.33333333333333,
+        "productName": "Freight",
+        "productId": "gKQoMPV2dovnwWwbJqyk",
+        "currentPrice": 200
+      }
+    ],
+    "poId": "Twn1y38ltGv6VIlL1iKE"
+  },
+  {
+    "id": "1EytdJ6VVYlgtT21NJ4H",
+    "entityId": "4f23d5Sf4pmf6YN68lab",
+    "performedBy": "bzVCh6MdgTPDPMeBBzPgsd4aNFG3",
+    "entityType": "materialRequirements",
+    "action": "MR_APPROVED",
+    "createdAt": "2026-08-17T09:50:04.202Z",
+    "details": "Material Requirement REQ-227063 was approved by Robin Mitra",
+    "userName": "Robin Mitra"
+  },
+  {
+    "id": "2wLhFknd7OTy8RPWsM2z",
+    "details": "Material Requirement REQ-947160 was approved by Robin Mitra",
+    "entityType": "materialRequirements",
+    "action": "MR_APPROVED",
+    "entityId": "YcCnB176nqbtDSlsCKBK",
+    "performedBy": "bzVCh6MdgTPDPMeBBzPgsd4aNFG3",
+    "createdAt": "2026-08-05T09:08:43.098Z",
+    "userName": "Robin Mitra"
+  },
+  {
+    "id": "APuXlG1U24M8IvjGDjjZ",
+    "userName": "Robin Mitra",
+    "action": "MR_APPROVED",
+    "createdAt": "2026-09-09T12:53:16.617Z",
+    "entityId": "WQtQwZJZYqfIQvKpA7wd",
+    "entityType": "materialRequirements",
+    "details": "Material Requirement REQ-448889 was approved by Robin Mitra",
+    "performedBy": "bzVCh6MdgTPDPMeBBzPgsd4aNFG3"
+  },
+  {
+    "id": "CHkcH65irNhYOpabtpk4",
+    "entityId": "gOHxeeyd2Phc2jJSo3WG",
+    "performedBy": "cuuBgGRjNpT8SP7FHiQOoV0zLPC2",
+    "action": "MR_APPROVED",
+    "details": "Material Requirement REQ-317903 was approved by Prashant",
+    "entityType": "materialRequirements",
+    "createdAt": "2026-09-01T09:35:43.604Z",
+    "userName": "Prashant"
+  },
+  {
+    "id": "CyfTxKynXi6stD6pY3fs",
+    "action": "PRICE_VERIFICATION_APPROVED",
+    "reason": "Ok",
+    "poNumber": "PO-2026-902",
+    "userId": "bzVCh6MdgTPDPMeBBzPgsd4aNFG3",
+    "userName": "Robin Mitra",
+    "highestPercentageIncrease": 350,
+    "timestamp": {
+      "type": "firestore/timestamp/1.0",
+      "seconds": 1786709262,
+      "nanoseconds": 318000000
+    },
+    "flaggedItems": [
+      {
+        "previousPrice": 20,
+        "currentPrice": 50,
+        "percentageIncrease": 150,
+        "productId": "tRIjTgWzL7dQJvmhkqBm",
+        "productName": "CPVC socket"
+      },
+      {
+        "percentageIncrease": 100,
+        "previousPrice": 20,
+        "productName": "CPVC end cap",
+        "productId": "WkxUbTNZ73AU0GzQ76tp",
+        "currentPrice": 40
+      },
+      {
+        "percentageIncrease": 350,
+        "currentPrice": 90,
+        "previousPrice": 20,
+        "productId": "1s3Bfv4QHnrN8DllxgxB",
+        "productName": "PVC Solvent"
+      }
+    ],
+    "poId": "7MUE8AwNUeHCNOnHkE5J",
+    "userEmail": "robin.mitra124421@gmail.com"
+  },
+  {
+    "id": "GAUQqB2Y1rzGKu8Xn6ox",
+    "details": "Material Requirement REQ-822061 was approved by Robin Mitra",
+    "userName": "Robin Mitra",
+    "action": "MR_APPROVED",
+    "createdAt": "2026-09-07T10:36:19.747Z",
+    "entityType": "materialRequirements",
+    "entityId": "Qg4wNOk8050hNPdM8Snn",
+    "performedBy": "bzVCh6MdgTPDPMeBBzPgsd4aNFG3"
+  },
+  {
+    "id": "M1M0TVaJd1jiOeVOVFEm",
+    "poId": "ev7Ad17B8qnWca5XaVYW",
+    "userEmail": "prabhatstructuremakerscom@system.local",
+    "userName": "Prabhat Yadav",
+    "timestamp": {
+      "type": "firestore/timestamp/1.0",
+      "seconds": 1788952324,
+      "nanoseconds": 226000000
+    },
+    "poNumber": "PO-2026-478",
+    "userId": "C18PyAhtN1UETUZ13Sw3E9wCqPg2",
+    "reason": "120 ft trolly h",
+    "flaggedItems": [
+      {
+        "currentPrice": 6000,
+        "productId": "0nBtinHcmrVDBB07zmtw",
+        "previousPrice": 4000,
+        "productName": "River Sand",
+        "percentageIncrease": 50
+      }
+    ],
+    "highestPercentageIncrease": 50,
+    "action": "PRICE_VERIFICATION_APPROVED"
+  },
+  {
+    "id": "O294dwUei2kswOBqJRiG",
+    "action": "PRICE_VERIFICATION_APPROVED",
+    "highestPercentageIncrease": 33.33333333333333,
+    "timestamp": {
+      "type": "firestore/timestamp/1.0",
+      "seconds": 1786521671,
+      "nanoseconds": 245000000
+    },
+    "userId": "bzVCh6MdgTPDPMeBBzPgsd4aNFG3",
+    "userEmail": "robin.mitra124421@gmail.com",
+    "poId": "St7Ydc0wZEeL26oUITUS",
+    "poNumber": "PO-2026-959",
+    "reason": "Vendor is different",
+    "userName": "Robin Mitra",
+    "flaggedItems": [
+      {
+        "productId": "gKQoMPV2dovnwWwbJqyk",
+        "currentPrice": 800,
+        "previousPrice": 600,
+        "productName": "Freight",
+        "percentageIncrease": 33.33333333333333
+      }
+    ]
+  },
+  {
+    "id": "aYfyf8kxIgP0a8sFihK0",
+    "entityId": "zncHkSV5R8dYamxASIgW",
+    "details": "Material Requirement REQ-312099 was approved by Robin Mitra",
+    "action": "MR_APPROVED",
+    "entityType": "materialRequirements",
+    "createdAt": "2026-08-13T10:23:11.304Z",
+    "userName": "Robin Mitra",
+    "performedBy": "bzVCh6MdgTPDPMeBBzPgsd4aNFG3"
+  },
+  {
+    "id": "bemWqQafYtmWB2SkdSuG",
+    "entityType": "purchaseRequisitions",
+    "details": "Purchase Requisition was approved by Robin Mitra",
+    "performedBy": "MyWaTpWvC2bWPbwFStmafQ9HZTz1",
+    "userName": "Robin Mitra",
+    "action": "PR_APPROVED",
+    "entityId": "YWIMBdLOaKf1E57owNLv",
+    "createdAt": "2026-06-11T12:16:46.453Z"
+  },
+  {
+    "id": "cSWmACYmTx06OkoJJ0lf",
+    "details": "Material Requirement REQ-437861 was approved by Prashant",
+    "action": "MR_APPROVED",
+    "createdAt": "2026-09-01T12:52:57.530Z",
+    "userName": "Prashant",
+    "entityId": "t3Dhxflt3ij2incQXIZj",
+    "performedBy": "cuuBgGRjNpT8SP7FHiQOoV0zLPC2",
+    "entityType": "materialRequirements"
+  },
+  {
+    "id": "ogXIuuRhJPVxjQR8K3AP",
+    "userName": "Robin Mitra",
+    "details": "Purchase Requisition was approved by Robin Mitra",
+    "entityType": "purchaseRequisitions",
+    "action": "PR_APPROVED",
+    "entityId": "zUsQDF5fKT8s7gBoVC5H",
+    "createdAt": "2026-06-11T12:44:03.880Z",
+    "performedBy": "MyWaTpWvC2bWPbwFStmafQ9HZTz1"
+  },
+  {
+    "id": "tGXJ3C94080w4jnU9wg2",
+    "action": "PR_APPROVED",
+    "details": "Purchase Requisition was approved by Robin Mitra",
+    "userName": "Robin Mitra",
+    "entityType": "purchaseRequisitions",
+    "entityId": "R1Qg40CtIude8UDHGguV",
+    "createdAt": "2026-06-12T07:32:04.536Z",
+    "performedBy": "MyWaTpWvC2bWPbwFStmafQ9HZTz1"
+  },
+  {
+    "id": "tXMMtKLmHLt0XsAwwng4",
+    "entityType": "materialRequirements",
+    "entityId": "Ky5YopNN0Jb6FfUSsfJa",
+    "action": "MR_APPROVED",
+    "performedBy": "bzVCh6MdgTPDPMeBBzPgsd4aNFG3",
+    "details": "Material Requirement REQ-905901 was approved by Robin Mitra",
+    "createdAt": "2026-08-05T12:32:10.340Z",
+    "userName": "Robin Mitra"
+  },
+  {
+    "id": "wSzTjJA1R5UiNFbZDERA",
+    "entityType": "materialRequirements",
+    "performedBy": "bzVCh6MdgTPDPMeBBzPgsd4aNFG3",
+    "details": "Material Requirement REQ-546888 was approved by Robin Mitra",
+    "entityId": "dABMN5f3NlV64u3NQaGZ",
+    "userName": "Robin Mitra",
+    "action": "MR_APPROVED",
+    "createdAt": "2026-09-05T08:06:08.908Z"
+  },
+  {
+    "id": "zEQPnQ1qPHCpg2GtD2Hv",
+    "action": "MR_APPROVED",
+    "entityId": "R9RV5mQHhg6ea5JCa5jb",
+    "performedBy": "bzVCh6MdgTPDPMeBBzPgsd4aNFG3",
+    "createdAt": "2026-08-05T08:57:34.938Z",
+    "entityType": "materialRequirements",
+    "details": "Material Requirement REQ-741674 was approved by Robin Mitra",
+    "userName": "Robin Mitra"
+  },
+  {
+    "id": "zkNhk6MQj1loOnGBIICv",
+    "details": "Material Requirement REQ-333923 was approved by Robin Mitra",
+    "entityId": "sdPbASpYPP1bDbVzLZSh",
+    "performedBy": "bzVCh6MdgTPDPMeBBzPgsd4aNFG3",
+    "action": "MR_APPROVED",
+    "entityType": "materialRequirements",
+    "userName": "Robin Mitra",
+    "createdAt": "2026-08-14T10:57:11.391Z"
+  }
+]

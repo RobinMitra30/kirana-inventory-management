@@ -1,0 +1,449 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "System users with tenant roles and shop assignments.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "name": { "type": "string" },
+        "shopId": { "type": "string" },
+        "role": { "type": "string", "enum": ["OWNER", "MANAGER", "STAFF"] },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "role"]
+    },
+    "Shop": {
+      "title": "Shop",
+      "description": "Retail shop tenant organization.",
+      "type": "object",
+      "properties": {
+        "shopId": { "type": "string" },
+        "shopName": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "phone": { "type": "string" },
+        "address": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] }
+      },
+      "required": ["shopId", "shopName", "ownerUid", "phone"]
+    },
+    "ShopMembership": {
+      "title": "ShopMembership",
+      "description": "Mapping of users to shops with tenant roles.",
+      "type": "object",
+      "properties": {
+        "shopId": { "type": "string" },
+        "uid": { "type": "string" },
+        "role": { "type": "string", "enum": ["OWNER", "MANAGER", "STAFF"] },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["shopId", "uid", "role"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Standardized product/material catalog.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "category": { "type": "string" },
+        "subcategory": { "type": "string" },
+        "unit": { "type": "string" },
+        "minStockLevel": { "type": "number" },
+        "description": { "type": "string" },
+        "sku": { "type": "string" },
+        "materialType": { "type": "string" },
+        "unitPrice": { "type": "number" }
+      }
+    },
+    "Project": {
+      "title": "Project",
+      "description": "Construction project site details.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "location": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "ON_HOLD", "COMPLETED"] },
+        "budget": { "type": "number" },
+        "managerId": { "type": "string" },
+        "startDate": { "type": "string" },
+        "endDate": { "type": "string" },
+        "progress": { "type": "number" }
+      }
+    },
+    "Vendor": {
+      "title": "Vendor",
+      "description": "Registered material suppliers.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "email": { "type": "string" },
+        "phone": { "type": "string" },
+        "address": { "type": "string" },
+        "category": { "type": "string" }
+      }
+    },
+    "SiteTask": {
+      "title": "SiteTask",
+      "description": "Specific actionable items on site.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "projectId": { "type": "string" },
+        "priority": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH"] },
+        "status": { "type": "string", "enum": ["TODO", "IN_PROGRESS", "QC_PENDING", "COMPLETED"] },
+        "assignedTo": { "type": "string" },
+        "dueDate": { "type": "string" }
+      }
+    },
+    "DailyReport": {
+      "title": "DailyReport",
+      "description": "Site daily progress report.",
+      "type": "object",
+      "properties": {
+        "projectId": { "type": "string" },
+        "date": { "type": "string" },
+        "supervisorId": { "type": "string" },
+        "stockDetails": { "type": "array", "items": { "type": "object" } },
+        "workDetails": { "type": "array", "items": { "type": "object" } },
+        "workTimelines": { "type": "array", "items": { "type": "object" } },
+        "workerDetails": { "type": "array", "items": { "type": "object" } },
+        "issues": { "type": "string" },
+        "photoUrls": { "type": "array", "items": { "type": "string" } },
+        "signature": { "type": "string" },
+        "status": { "type": "string", "enum": ["DRAFT", "SUBMITTED", "APPROVED"] },
+        "createdAt": { "type": "string" }
+      }
+    },
+    "PurchaseRequisition": {
+      "title": "PurchaseRequisition",
+      "type": "object",
+      "properties": {
+        "projectId": { "type": "string" },
+        "items": { "type": "array" },
+        "status": { "type": "string" },
+        "createdBy": { "type": "string" }
+      }
+    },
+    "PurchaseOrder": {
+      "title": "PurchaseOrder",
+      "type": "object",
+      "properties": {
+        "projectId": { "type": "string" },
+        "vendorId": { "type": "string" },
+        "items": { "type": "array" },
+        "status": { "type": "string" }
+      }
+    },
+    "GRN": {
+      "title": "GRN",
+      "type": "object",
+      "properties": {
+        "projectId": { "type": "string" },
+        "poId": { "type": "string" },
+        "vendorId": { "type": "string" },
+        "status": { "type": "string" }
+      }
+    },
+    "Stock": {
+      "title": "Stock",
+      "type": "object",
+      "properties": {
+        "projectId": { "type": "string" },
+        "productId": { "type": "string" },
+        "quantity": { "type": "number" }
+      }
+    },
+    "StockMovement": {
+      "title": "StockMovement",
+      "type": "object",
+      "properties": {
+        "projectId": { "type": "string" },
+        "productId": { "type": "string" },
+        "type": { "type": "string" },
+        "quantity": { "type": "number" }
+      }
+    },
+    "CatalogImport": {
+      "title": "CatalogImport",
+      "description": "Log of bulk product imports.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "userName": { "type": "string" },
+        "fileName": { "type": "string" },
+        "totalRows": { "type": "number" },
+        "successCount": { "type": "number" },
+        "failedCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["PENDING", "COMPLETED", "FAILED"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "ProjectIssue": {
+      "title": "ProjectIssue",
+      "description": "Site issues and blockers representing roadblocks or safety concerns.",
+      "type": "object",
+      "properties": {
+        "projectId": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "category": { "type": "string", "enum": ["MATERIAL", "LABOR", "WEATHER", "MACHINERY", "SAFETY", "OTHER"] },
+        "priority": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH", "CRITICAL"] },
+        "status": { "type": "string", "enum": ["OPEN", "RESOLVED"] },
+        "reportedBy": { "type": "string" },
+        "assignedTo": { "type": "string" },
+        "resolutionNotes": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "resolvedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["projectId", "title", "description", "category", "priority", "status", "reportedBy", "createdAt"]
+    },
+    "Estimate": {
+      "title": "Estimate",
+      "description": "CostPro Module Estimation.",
+      "type": "object",
+      "properties": {
+        "orgId": { "type": "string" },
+        "buildingSpecs": { "type": "object" },
+        "estimationResult": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string" }
+      },
+      "required": ["orgId", "buildingSpecs", "createdAt", "updatedAt", "createdBy"]
+    },
+    "EstimateAuditLog": {
+      "title": "EstimateAuditLog",
+      "description": "CostPro Module Estimate Audit Log.",
+      "type": "object",
+      "properties": {
+        "orgId": { "type": "string" },
+        "estimateId": { "type": "string" },
+        "action": { "type": "string", "enum": ["CREATE", "UPDATE", "DELETE"] },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "userId": { "type": "string" }
+      },
+      "required": ["orgId", "estimateId", "action", "timestamp", "userId"]
+    },
+    "GenericAuditLog": {
+      "title": "GenericAuditLog",
+      "description": "Generic system-wide audit logs for entities.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "action": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "entityId": { "type": "string" },
+        "changes": { "type": "object" }
+      },
+      "required": ["userId", "action", "timestamp", "entityId"]
+    },
+    "PODeletionAudit": {
+      "title": "PODeletionAudit",
+      "description": "Audit records for deleted or voided purchase orders.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "poId": { "type": "string" },
+        "poNumber": { "type": "string" },
+        "vendorId": { "type": "string" },
+        "projectId": { "type": "string" },
+        "totalAmount": { "type": "number" },
+        "status": { "type": "string" },
+        "deletedBy": { "type": "string" },
+        "deletedByName": { "type": "string" },
+        "deletedAt": { "type": "string", "format": "date-time" },
+        "reason": { "type": "string" },
+        "action": { "type": "string", "enum": ["VOIDED", "DELETED"] },
+        "dependencies": { "type": "object" }
+      },
+      "required": ["id", "poId", "deletedBy", "action", "reason"]
+    },
+    "DCAuditLog": {
+      "title": "DCAuditLog",
+      "description": "Specific lifecycle and dispatch audits for Delivery Challans.",
+      "type": "object",
+      "properties": {
+        "dcId": { "type": "string" },
+        "action": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "userId": { "type": "string" }
+      }
+    },
+    "ReservationAudit": {
+      "title": "ReservationAudit",
+      "description": "Reservation modifications and release history.",
+      "type": "object",
+      "properties": {
+        "resId": { "type": "string" },
+        "action": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "userId": { "type": "string" }
+      }
+    },
+    "RateMaster": {
+      "title": "RateMaster",
+      "description": "Rate master settings for an organization.",
+      "type": "object",
+      "properties": {
+        "orgId": { "type": "string" },
+        "materials": { "type": "object" },
+        "labour": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string" }
+      },
+      "required": ["orgId", "materials", "labour", "updatedAt", "updatedBy"]
+    },
+    "MPPWDSORItem": {
+      "title": "MPPWDSORItem",
+      "description": "Centralized MP PWD SOR 2022-2025 item with full rate, material, and labour analysis breakdown.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "chapterNumber": { "type": "number" },
+        "chapterName": { "type": "string" },
+        "subChapter": { "type": "string" },
+        "itemNumber": { "type": "string" },
+        "itemCode": { "type": "string" },
+        "itemDescription": { "type": "string" },
+        "unit": { "type": "string" },
+        "completeSpecification": { "type": "string" },
+        "cpwdReference": { "type": "string" },
+        "isCode": { "type": "string" },
+        "measurementRules": { "type": "string" },
+        "applicableNotes": { "type": "string" },
+        "rateAnalysis": { "type": "object" },
+        "labourAnalysis": { "type": "array", "items": { "type": "object" } },
+        "materialAnalysis": { "type": "array", "items": { "type": "object" } },
+        "machineryAnalysis": { "type": "array", "items": { "type": "object" } },
+        "testingRequirement": { "type": "string" },
+        "waterCharges": { "type": "number" },
+        "royalty": { "type": "number" },
+        "lead": { "type": "number" },
+        "lift": { "type": "number" },
+        "contractorProfit": { "type": "number" },
+        "overheads": { "type": "number" },
+        "gst": { "type": "number" },
+        "effectiveDate": { "type": "string" },
+        "amendmentHistory": { "type": "string" },
+        "version": { "type": "string", "enum": ["SOR 2022", "SOR 2023", "SOR 2024", "SOR 2025"] }
+      },
+      "required": ["id", "chapterNumber", "chapterName", "subChapter", "itemNumber", "itemCode", "itemDescription", "unit", "rateAnalysis", "version"]
+    },
+    "MaterialCategory": {
+      "title": "MaterialCategory",
+      "description": "Category for construction materials.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" }
+      },
+      "required": ["name"]
+    },
+    "MaterialSubcategory": {
+      "title": "MaterialSubcategory",
+      "description": "Sub-category for construction materials.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "categoryId": { "type": "string" },
+        "categoryName": { "type": "string" }
+      },
+      "required": ["name", "categoryId", "categoryName"]
+    },
+    "MaterialType": {
+      "title": "MaterialType",
+      "description": "Material types dependent on subcategory.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "subcategoryId": { "type": "string" },
+        "subcategoryName": { "type": "string" }
+      },
+      "required": ["name", "subcategoryId", "subcategoryName"]
+    },
+    "UOM": {
+      "title": "UOM",
+      "description": "Unit of measure.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" }
+      },
+      "required": ["name"]
+    },
+    "MaterialSize": {
+      "title": "MaterialSize",
+      "description": "Standard sizing suggestions dependent on subcategory.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "subcategoryId": { "type": "string" },
+        "subcategoryName": { "type": "string" }
+      },
+      "required": ["name", "subcategoryId", "subcategoryName"]
+    },
+    "DeliveryChallan": {
+      "title": "DeliveryChallan",
+      "description": "Delivery challan record for material flow management.",
+      "type": "object",
+      "properties": {
+        "dcId": { "type": "string" },
+        "dcNumber": { "type": "string" },
+        "dcType": { "type": "string", "enum": ["Internal Delivery Challan", "Vendor Delivery Challan", "Return Delivery Challan", "Inter Project Transfer"] },
+        "status": { "type": "string", "enum": ["Draft", "Approved", "Dispatched", "In Transit", "Delivered", "Closed"] },
+        "projectId": { "type": "string" },
+        "projectName": { "type": "string" },
+        "source": { "type": "string" },
+        "destination": { "type": "string" },
+        "warehouseId": { "type": "string" },
+        "vendorId": { "type": "string" },
+        "dispatchDate": { "type": "string" },
+        "expectedDeliveryDate": { "type": "string" },
+        "vehicleNumber": { "type": "string" },
+        "driverName": { "type": "string" },
+        "driverMobile": { "type": "string" },
+        "transporter": { "type": "string" },
+        "remarks": { "type": "string" },
+        "createdBy": { "type": "string" },
+        "approvedBy": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["dcId", "dcNumber", "dcType", "status", "projectId", "projectName", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/shops/{shopId}": { "schema": "Shop", "description": "Retail shop tenant organizations." },
+    "/shopMemberships/{membershipId}": { "schema": "ShopMembership", "description": "User shop memberships." },
+    "/users/{userId}": { "schema": "User", "description": "User profiles." },
+    "/projects/{projectId}": { "schema": "Project", "description": "Project data." },
+    "/vendors/{vendorId}": { "schema": "Vendor", "description": "Vendor directory." },
+    "/products/{productId}": { "schema": "Product", "description": "Product catalog." },
+    "/siteTasks/{taskId}": { "schema": "SiteTask", "description": "Site tasks." },
+    "/dailyReports/{reportId}": { "schema": "DailyReport", "description": "Daily progress reports." },
+    "/purchaseRequisitions/{prId}": { "schema": "PurchaseRequisition", "description": "Purchase requisitions." },
+    "/purchaseOrders/{poId}": { "schema": "PurchaseOrder", "description": "Purchase orders." },
+    "/grns/{grnId}": { "schema": "GRN", "description": "Goods receipt notes." },
+    "/stocks/{stockId}": { "schema": "Stock", "description": "Real-time stock levels." },
+    "/stockMovements/{movementId}": { "schema": "StockMovement", "description": "Audit trail for stock." },
+    "/catalogImports/{importId}": { "schema": "CatalogImport", "description": "History of catalog imports." },
+    "/projectIssues/{issueId}": { "schema": "ProjectIssue", "description": "Project issues and blockages tracking." },
+    "/organizations/{orgId}/estimates/{estimateId}": { "schema": "Estimate", "description": "Cost estimates for organizations." },
+    "/organizations/{orgId}/estimateAuditLogs/{logId}": { "schema": "EstimateAuditLog", "description": "Audit logs for cost estimates." },
+    "/organizations/{orgId}/settings/rateMaster": { "schema": "RateMaster", "description": "Rate master configuration." },
+    "/audit_logs/{logId}": { "schema": "GenericAuditLog", "description": "Generic system audit logs." },
+    "/mp_pwd_sor/{sorId}": { "schema": "MPPWDSORItem", "description": "Master MP PWD SOR items library." },
+    "/material_categories/{catId}": { "schema": "MaterialCategory", "description": "Material categories." },
+    "/material_subcategories/{subcatId}": { "schema": "MaterialSubcategory", "description": "Material subcategories." },
+    "/material_types/{typeId}": { "schema": "MaterialType", "description": "Material types." },
+    "/uoms/{uomId}": { "schema": "UOM", "description": "Units of measure." },
+    "/material_sizes/{sizeId}": { "schema": "MaterialSize", "description": "Material sizes suggestions." },
+    "/deliveryChallans/{dcId}": { "schema": "DeliveryChallan", "description": "Delivery challans for shipment management." },
+    "/poDeletionAudit/{auditId}": { "schema": "PODeletionAudit", "description": "PO deletion and voiding audit logs." },
+    "/dcAuditLogs/{auditId}": { "schema": "DCAuditLog", "description": "Delivery Challan audit logs." },
+    "/reservation_audit/{auditId}": { "schema": "ReservationAudit", "description": "Reservation audit logs." }
+  }
+}
