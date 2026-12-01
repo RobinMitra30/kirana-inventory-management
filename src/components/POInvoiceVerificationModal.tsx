@@ -76,7 +76,9 @@ export function POInvoiceVerificationModal({
   const gstAmount = po ? (po.gstAmount ?? 0) : (temporaryPoData?.gstAmount || 0);
   
   const vendorName = temporaryPoData?.vendorName || 
-    vendors.find(v => v.id === po?.vendorId)?.name || 'Specified Vendor';
+    vendors.find(v => v.id === po?.vendorId)?.name ||
+    po?.vendorName ||
+    'Specified Vendor';
     
   const projectName = temporaryPoData?.projectName || 
     projects.find(p => p.id === po?.projectId)?.name || 'Assigned Project';

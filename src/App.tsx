@@ -10,28 +10,87 @@ import LandingPage from './pages/LandingPage';
 import LoginPage from './pages/LoginPage';
 import ShopOnboardingPage from './pages/ShopOnboardingPage';
 
+// Resilient lazy wrapper to recover from stale Vite dep hashes or transient chunk fetch failures
+function isDynamicImportFetchError(err: unknown): boolean {
+  const msg = String((err as any)?.message || err || '').toLowerCase();
+  return (
+    msg.includes('failed to fetch dynamically imported module') ||
+    msg.includes('importing a module script failed') ||
+    msg.includes('error loading dynamically imported module') ||
+    msg.includes('loading chunk')
+  );
+}
+
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  importer: () => Promise<{ default: T }>,
+  moduleKey: string
+) {
+  return lazy(async () => {
+    const storageKey = `kirana_lazy_reload_${moduleKey}`;
+    try {
+      const mod = await importer();
+      try {
+        sessionStorage.removeItem(storageKey);
+      } catch {
+        // ignore storage errors
+      }
+      return mod;
+    } catch (firstError) {
+      if (!isDynamicImportFetchError(firstError)) {
+        throw firstError;
+      }
+      // Retry once after a short delay in case Vite just finished optimizing deps
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      try {
+        const mod = await importer();
+        try {
+          sessionStorage.removeItem(storageKey);
+        } catch {
+          // ignore storage errors
+        }
+        return mod;
+      } catch (secondError) {
+        let alreadyReloaded = false;
+        try {
+          alreadyReloaded = sessionStorage.getItem(storageKey) === '1';
+          if (!alreadyReloaded) {
+            sessionStorage.setItem(storageKey, '1');
+          }
+        } catch {
+          // ignore storage errors
+        }
+        if (!alreadyReloaded && typeof window !== 'undefined') {
+          window.location.reload();
+          return new Promise<{ default: T }>(() => {});
+        }
+        throw secondError;
+      }
+    }
+  });
+}
+
 // Lazy-loaded retail application pages
-const AboutUs = lazy(() => import('./pages/AboutUs'));
-const Dashboard = lazy(() => import('./pages/Dashboard'));
-const InventoryDashboard = lazy(() => import('./pages/InventoryDashboard'));
-const ProductsPage = lazy(() => import('./pages/ProductsPage'));
-const InventoryControl = lazy(() => import('./pages/InventoryControl'));
-const SalesImportPage = lazy(() => import('./pages/SalesImportPage'));
-const ReorderRecommendationsPage = lazy(() => import('./pages/ReorderRecommendationsPage'));
-const AiAssistantPage = lazy(() => import('./pages/AiAssistantPage'));
-const StockMovements = lazy(() => import('./pages/StockMovements'));
-const VendorsPage = lazy(() => import('./pages/SuppliersPage'));
-const OrdersPage = lazy(() => import('./pages/OrdersPage'));
-const ReportsPage = lazy(() => import('./pages/ReportsPage'));
-const UsersPage = lazy(() => import('./pages/UsersPage'));
-const AdminPage = lazy(() => import('./pages/AdminPage'));
-const AdminBackupRecoveryPage = lazy(() => import('./pages/AdminBackupRecoveryPage'));
-const DataRecoveryPage = lazy(() => import('./pages/DataRecoveryPage'));
-const AdminDataManagement = lazy(() => import('./pages/AdminDataManagement'));
-const BillingPage = lazy(() => import('./pages/BillingPage'));
-const SalesHistoryPage = lazy(() => import('./pages/SalesHistoryPage'));
-const SalesReturnsPage = lazy(() => import('./pages/SalesReturnsPage'));
-const SalesReportsPage = lazy(() => import('./pages/SalesReportsPage'));
+const AboutUs = lazyWithRetry(() => import('./pages/AboutUs'), 'AboutUs');
+const Dashboard = lazyWithRetry(() => import('./pages/Dashboard'), 'Dashboard');
+const InventoryDashboard = lazyWithRetry(() => import('./pages/InventoryDashboard'), 'InventoryDashboard');
+const ProductsPage = lazyWithRetry(() => import('./pages/ProductsPage'), 'ProductsPage');
+const InventoryControl = lazyWithRetry(() => import('./pages/InventoryControl'), 'InventoryControl');
+const SalesImportPage = lazyWithRetry(() => import('./pages/SalesImportPage'), 'SalesImportPage');
+const ReorderRecommendationsPage = lazyWithRetry(() => import('./pages/ReorderRecommendationsPage'), 'ReorderRecommendationsPage');
+const AiAssistantPage = lazyWithRetry(() => import('./pages/AiAssistantPage'), 'AiAssistantPage');
+const StockMovements = lazyWithRetry(() => import('./pages/StockMovements'), 'StockMovements');
+const VendorsPage = lazyWithRetry(() => import('./pages/SuppliersPage'), 'SuppliersPage');
+const OrdersPage = lazyWithRetry(() => import('./pages/OrdersPage'), 'OrdersPage');
+const ReportsPage = lazyWithRetry(() => import('./pages/ReportsPage'), 'ReportsPage');
+const UsersPage = lazyWithRetry(() => import('./pages/UsersPage'), 'UsersPage');
+const AdminPage = lazyWithRetry(() => import('./pages/AdminPage'), 'AdminPage');
+const AdminBackupRecoveryPage = lazyWithRetry(() => import('./pages/AdminBackupRecoveryPage'), 'AdminBackupRecoveryPage');
+const DataRecoveryPage = lazyWithRetry(() => import('./pages/DataRecoveryPage'), 'DataRecoveryPage');
+const AdminDataManagement = lazyWithRetry(() => import('./pages/AdminDataManagement'), 'AdminDataManagement');
+const BillingPage = lazyWithRetry(() => import('./pages/BillingPage'), 'BillingPage');
+const SalesHistoryPage = lazyWithRetry(() => import('./pages/SalesHistoryPage'), 'SalesHistoryPage');
+const SalesReturnsPage = lazyWithRetry(() => import('./pages/SalesReturnsPage'), 'SalesReturnsPage');
+const SalesReportsPage = lazyWithRetry(() => import('./pages/SalesReportsPage'), 'SalesReportsPage');
 
 function RouteLoadingFallback() {
   return (

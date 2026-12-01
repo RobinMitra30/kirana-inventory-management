@@ -19,14 +19,14 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/com
 import { Badge } from '@/components/ui/badge';
 import { Store } from 'lucide-react';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { POService, MovementService, ProductService, ProjectService, VendorService, GRNService, InventoryService, PRService } from '@/services/store';
-import { PurchaseOrder, StockMovement, Product, MovementType, Project, Vendor, GRN, Stock, PurchaseRequisition, MAIN_WAREHOUSE_PROJECT_ID } from '@/types';
+import { POService, MovementService, ProductService, ProjectService, VendorService, SupplierService, GRNService, InventoryService } from '@/services/store';
+import { PurchaseOrder, StockMovement, Product, MovementType, Project, Vendor, Supplier, GRN, Stock, MAIN_WAREHOUSE_PROJECT_ID, UserRole } from '@/types';
 import { isActivePOForCredit } from '@/utils/paymentUtils';
 import { calculateStockForProduct, filterTenantScoped } from '@/utils/inventory';
+import { mergeVendorsAndSuppliers, resolveVendorOrSupplier } from '@/utils/displayHelpers';
 import { cn } from '@/lib/utils';
 import { Download, Search, FileSpreadsheet, TrendingUp, ShoppingCart, Warehouse, AlertTriangle, FileText } from 'lucide-react';
 import { useAuth } from '@/lib/auth-context';
-import { UserRole } from '@/types';
 import { formatDateIndian } from "@/utils/dateFormatter";
 
 const COLORS = ['#0f172a', '#ea580c', '#3b82f6', '#10b981', '#6366f1', '#f59e0b', '#ec4899', '#8b5cf6'];
@@ -40,23 +40,22 @@ export default function ReportsPage() {
   const [products, setProducts] = useState<Product[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [vendors, setVendors] = useState<Vendor[]>([]);
+  const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [grns, setGrns] = useState<GRN[]>([]);
   const [stocks, setStocks] = useState<Stock[]>([]);
-  const [prs, setPrs] = useState<PurchaseRequisition[]>([]);
-  
+
   const [selectedProject, setSelectedProject] = useState<string>('ALL');
   const [isLoading, setIsLoading] = useState(true);
   const [timeFilter, setTimeFilter] = useState<'30D'|'3M'|'6M'|'12M'>('6M');
 
   // Page level tabs
   const [activeTab, setActiveTab] = useState<'ANALYTICS' | 'REPORTS'>('ANALYTICS');
-  // 5 Spec-defined report types + Delivery Challan Logistics & Audit Reports
+  // Spec-defined report types
   const [selectedReportType, setSelectedReportType] = useState<
     | 'MATERIAL_REQUIREMENT'
     | 'PROCUREMENT'
     | 'VENDOR_PROCUREMENT'
     | 'WAREHOUSE_FULFILLMENT'
-    | 'SITE_CONSUMPTION'
     | 'DELIVERY_CHALLAN'
     | 'DISPATCH'
     | 'TRANSIT'
@@ -92,6 +91,13 @@ export default function ReportsPage() {
         setVendors(data);
       }
     });
+    const unsubSuppliers = shopId
+      ? SupplierService.subscribe(shopId, (data) => {
+          if (isMounted) {
+            setSuppliers(data);
+          }
+        })
+      : () => {};
     const unsubGrns = GRNService.subscribe((data) => {
       if (isMounted) {
         setGrns(projectIdParam ? data.filter(d => d.projectId === projectIdParam) : data);
@@ -100,11 +106,6 @@ export default function ReportsPage() {
     const unsubStocks = InventoryService.subscribe((data) => {
       if (isMounted) {
         setStocks(projectIdParam ? data.filter(d => d.projectId === projectIdParam) : data);
-      }
-    });
-    const unsubPrs = PRService.subscribe((data) => {
-      if (isMounted) {
-        setPrs(projectIdParam ? data.filter(d => d.projectId === projectIdParam) : data);
       }
     });
 
@@ -121,11 +122,13 @@ export default function ReportsPage() {
       unsubProducts();
       unsubProjects();
       unsubVendors();
+      unsubSuppliers();
       unsubGrns();
       unsubStocks();
-      unsubPrs();
     };
-  }, [projectIdParam]);
+  }, [projectIdParam, shopId]);
+
+  const allVendors = useMemo(() => mergeVendorsAndSuppliers(vendors, suppliers), [vendors, suppliers]);
 
   const { filteredPos, filteredMovements } = useMemo(() => {
     const now = new Date();
@@ -362,11 +365,6 @@ export default function ReportsPage() {
 
   // 2. Procurement Report Data
   const procurementReport = useMemo(() => {
-    const totalPRs = prs.length;
-    const pendingPR = prs.filter(pr => pr.status === 'PENDING_APPROVAL').length;
-    const approvedPR = prs.filter(pr => pr.status === 'APPROVED' || pr.status === 'CONVERTED_TO_PO').length;
-    const rejectedPR = prs.filter(pr => pr.status === 'REJECTED').length;
-
     const totalPOs = pos.filter(po => isActivePOForCredit(po)).length;
     const approvedPOs = pos.filter(po => isActivePOForCredit(po) && ['APPROVED', 'SHIPPED', 'PARTIAL_RECEIVED', 'PARTIALLY_RECEIVED', 'RECEIVED', 'FULLY_RECEIVED'].includes(po.status)).length;
     const completedPOs = pos.filter(po => isActivePOForCredit(po) && ['RECEIVED', 'FULLY_RECEIVED', 'CLOSED'].includes(po.status)).length;
@@ -387,7 +385,7 @@ export default function ReportsPage() {
     }> = [];
 
     pos.forEach(po => {
-      const vendor = vendors.find(v => v.id === po.vendorId);
+      const vendor = resolveVendorOrSupplier(po.vendorId, allVendors, suppliers, po.vendorName);
       const project = projects.find(p => p.id === po.projectId);
       po.items.forEach(item => {
         detailedItemsList.push({
@@ -397,7 +395,7 @@ export default function ReportsPage() {
           itemName: item.productName || 'Unknown Material',
           qtyOrdered: item.quantityOrdered,
           price: item.unitPrice,
-          vendorName: vendor?.name || 'Unknown Vendor',
+          vendorName: vendor?.name || po.vendorName || 'Unknown Vendor',
           projectName: project?.name || 'Global Shared',
           status: po.status,
           createdAt: po.createdAt
@@ -407,10 +405,6 @@ export default function ReportsPage() {
 
     return {
       metrics: {
-        totalPRs,
-        pendingPR,
-        approvedPR,
-        rejectedPR,
         totalPOs,
         approvedPOs,
         completedPOs,
@@ -419,11 +413,11 @@ export default function ReportsPage() {
       },
       detailedItemsList
     };
-  }, [prs, pos, vendors, projects]);
+  }, [pos, allVendors, suppliers, projects]);
 
   // 3. Vendor Procurement Report Data
   const vendorProcurementReport = useMemo(() => {
-    return vendors.map(vendor => {
+    return allVendors.map(vendor => {
       const vendorPOs = pos.filter(po => po.vendorId === vendor.id && isActivePOForCredit(po));
       const totalOrdersCount = vendorPOs.length;
       const spentAmount = vendorPOs.reduce((sum, po) => sum + po.totalAmount, 0);
@@ -444,7 +438,7 @@ export default function ReportsPage() {
         outstandingDue: activePending > 0 ? spentAmount * 0.4 : 0
       };
     }).sort((a, b) => b.spent - a.spent);
-  }, [vendors, pos]);
+  }, [allVendors, pos]);
 
   // 4. Warehouse Fulfillment Report Data
   const warehouseFulfillmentReport = useMemo(() => {
@@ -505,36 +499,6 @@ export default function ReportsPage() {
     };
   }, [filteredMovements, pos, grns]);
 
-  // 5. Site Consumption Report Data
-  const siteConsumptionReport = useMemo(() => {
-    return projects.map(proj => {
-      const projectMovements = movements.filter(m => m.projectId === proj.id);
-      const totalConsumptionQty = projectMovements.filter(m => 
-        m.type === MovementType.MATERIAL_ISSUE || 
-        m.type === MovementType.CONSUMPTION_ENTRY || 
-        m.type === MovementType.SITE_TRANSFER ||
-        m.type === MovementType.ISSUE_TO_SITE ||
-        m.type === MovementType.OUT
-      ).reduce((sum, m) => sum + Math.abs(m.quantity), 0);
-
-      let estimatedConsumedValue = 0;
-      projectMovements.forEach(m => {
-         const product = products.find(p => p.id === m.productId);
-         const cost = product?.minStockLevel ? (product?.minStockLevel * 100) / 10 : 250;
-         estimatedConsumedValue += Math.abs(m.quantity) * cost;
-      });
-
-      return {
-        id: proj.id,
-        name: proj.name,
-        location: proj.location || 'N/A',
-        consumptionQty: totalConsumptionQty,
-        consumedValue: estimatedConsumedValue,
-        status: proj.status || 'ACTIVE'
-      };
-    }).sort((a, b) => b.consumptionQty - a.consumptionQty);
-  }, [projects, movements, products]);
-
   if (isLoading) {
     return (
       <div className="flex items-center justify-center h-[60vh]">
@@ -571,10 +535,6 @@ export default function ReportsPage() {
           const project = projects.find(p => p.id === m.projectId);
           return `"${formatDateIndian(new Date(m.createdAt))}","${product?.name || 'N/A'}",${m.quantity},"${m.type}","${project?.name || 'Main Warehouse'}"`;
         }).join("\n");
-    } else if (selectedReportType === 'SITE_CONSUMPTION') {
-      fileName = "Site_Consumption_Report.csv";
-      csvContent = "Project Site,Location,Status,Consumption Qty,Est Value (INR)\n" + 
-        siteConsumptionReport.map(r => `"${r.name}","${r.location}","${r.status}",${r.consumptionQty},${r.consumedValue}`).join("\n");
     }
 
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -792,7 +752,6 @@ export default function ReportsPage() {
                     {profile?.role !== UserRole.SITE_SUPERVISOR && <SelectItem value="PROCUREMENT">Procurement Report</SelectItem>}
                     {profile?.role !== UserRole.SITE_SUPERVISOR && <SelectItem value="VENDOR_PROCUREMENT">Vendor Procurement Report</SelectItem>}
                     {profile?.role !== UserRole.SITE_SUPERVISOR && <SelectItem value="WAREHOUSE_FULFILLMENT">Warehouse Fulfillment Report</SelectItem>}
-                    <SelectItem value="SITE_CONSUMPTION">Site Consumption Report</SelectItem>
                     <SelectItem value="DELIVERY_CHALLAN">Delivery Challan Report</SelectItem>
                     <SelectItem value="DISPATCH">Dispatch Report</SelectItem>
                     <SelectItem value="TRANSIT">Transit Report</SelectItem>
@@ -935,14 +894,7 @@ export default function ReportsPage() {
 
           {selectedReportType === 'PROCUREMENT' && (
             <div className="space-y-6">
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
-                <Card className="rounded-2xl p-6 bg-white border border-slate-100">
-                  <p className="text-xs text-slate-500 font-bold uppercase tracking-wider">Total PR Count</p>
-                  <h3 className="text-3xl font-black text-slate-950 mt-1">{procurementReport.metrics.totalPRs}</h3>
-                  <div className="text-[11px] text-slate-400 mt-1 font-mono">
-                    {procurementReport.metrics.pendingPR} Pending / {procurementReport.metrics.approvedPR} Approved
-                  </div>
-                </Card>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">
                 <Card className="rounded-2xl p-6 bg-white border border-slate-100">
                   <p className="text-xs text-slate-500 font-bold uppercase tracking-wider">Total PO Volume</p>
                   <h3 className="text-3xl font-black text-slate-950 mt-1">{procurementReport.metrics.totalPOs}</h3>
@@ -969,7 +921,7 @@ export default function ReportsPage() {
               <Card className="rounded-[2rem] border-none shadow-xl shadow-slate-200/50 bg-white overflow-hidden">
                 <CardHeader className="p-8 border-b border-slate-50">
                   <CardTitle className="text-lg font-black text-slate-900 italic font-serif">Procurement Item Ledger</CardTitle>
-                  <p className="text-xs text-slate-500 font-medium font-heading">Itemized purchase records mapping directly to suppliers and active requisitions</p>
+                  <p className="text-xs text-slate-500 font-medium font-heading">Itemized purchase records mapping directly to suppliers and purchase orders</p>
                 </CardHeader>
                 <CardContent className="p-0 overflow-x-auto w-full">
                   <div className="hidden md:block min-w-full">
@@ -1245,87 +1197,6 @@ export default function ReportsPage() {
                            </div>
                         );
                      })}
-                  </div>
-                </CardContent>
-              </Card>
-            </div>
-          )}
-
-          {selectedReportType === 'SITE_CONSUMPTION' && (
-            <div className="space-y-6">
-              <Card className="rounded-[2rem] border-none shadow-xl shadow-slate-200/50 bg-white overflow-hidden">
-                <CardHeader className="p-8 border-b border-slate-50">
-                  <CardTitle className="text-lg font-black text-slate-900 italic font-serif">Project Site Consumption Ledger</CardTitle>
-                  <p className="text-xs text-slate-500 font-medium">Aggregate materials consumption and estimated construction goods mobilization volume by active site</p>
-                </CardHeader>
-                <CardContent className="p-0 overflow-x-auto w-full">
-                  <div className="hidden md:block min-w-full">
-                  <table className="w-full text-left text-sm">
-                    <thead className="bg-slate-50/50 text-slate-600 font-bold uppercase text-[11px] tracking-wider">
-                      <tr>
-                        <th className="py-4 pl-8">Project Construction Site</th>
-                        <th>Site Location</th>
-                        <th className="text-right">Cumulative Consumption Qty</th>
-                        <th className="text-right pr-8 text-primary font-black">Estimated Value Transferred (₹)</th>
-                        <th>Project Status</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-50">
-                      {siteConsumptionReport.map((row) => (
-                        <tr key={row.id} className="hover:bg-slate-50/50 transition-colors">
-                          <td className="py-4 pl-8 font-bold text-slate-950 text-lg">
-                            {row.name}
-                          </td>
-                          <td className="text-slate-600 text-xs font-semibold">{row.location}</td>
-                          <td className="text-right font-mono font-black text-slate-700 text-base">{row.consumptionQty.toLocaleString()} units</td>
-                          <td className="text-right pr-8 font-mono font-black text-slate-950 text-lg">
-                            ₹{row.consumedValue.toLocaleString()}
-                          </td>
-                          <td>
-                            <span className={cn(
-                              "inline-block rounded-full px-2.5 py-1 text-[10px] font-black uppercase",
-                              row.status === 'COMPLETED' ? "bg-slate-100 text-slate-700" : "bg-emerald-50 text-emerald-850"
-                            )}>
-                              {row.status}
-                            </span>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  </div>
-
-                  {/* Mobile View */}
-                  <div className="md:hidden flex flex-col divide-y divide-slate-100">
-                     {siteConsumptionReport.length === 0 ? (
-                        <div className="p-8 text-center text-slate-400 italic">No project sites found.</div>
-                     ) : siteConsumptionReport.map((row) => (
-                        <div key={row.id} className="p-4 flex flex-col gap-3 relative overflow-hidden">
-                           <div className="flex justify-between items-start">
-                              <div>
-                                 <h4 className="font-bold text-slate-950 text-lg leading-tight">{row.name}</h4>
-                                 <p className="text-slate-500 font-medium text-xs mt-0.5">{row.location}</p>
-                              </div>
-                              <span className={cn(
-                                "inline-block rounded-full px-2.5 py-1 text-[10px] font-black uppercase shadow-xs shrink-0",
-                                row.status === 'COMPLETED' ? "bg-slate-100 text-slate-700" : "bg-emerald-50 text-emerald-700"
-                              )}>
-                                {row.status}
-                              </span>
-                           </div>
-                           
-                           <div className="grid grid-cols-2 gap-2 mt-2 bg-slate-50 p-3 rounded-2xl border border-slate-100">
-                              <div className="flex flex-col">
-                                 <span className="text-[10px] text-slate-400 font-bold uppercase tracking-widest mb-1">Consumption Qty</span>
-                                 <span className="font-mono font-black text-slate-700">{row.consumptionQty.toLocaleString()} <span className="text-[10px] font-sans text-slate-500">units</span></span>
-                              </div>
-                              <div className="flex flex-col text-right">
-                                 <span className="text-[10px] text-slate-400 font-bold uppercase tracking-widest mb-1">Estimated Value</span>
-                                 <span className="font-mono font-black text-slate-950 text-base">₹{row.consumedValue.toLocaleString()}</span>
-                              </div>
-                           </div>
-                        </div>
-                     ))}
                   </div>
                 </CardContent>
               </Card>

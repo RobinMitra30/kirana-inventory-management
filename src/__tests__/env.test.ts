@@ -147,6 +147,27 @@ runTest('10. Secret values never appear in validation errors', () => {
   });
 });
 
+runTest('11. Missing Olostep key when Olostep is optional', () => {
+  const { config, errors } = validateEnv({
+    NODE_ENV: 'development',
+    PORT: '3000'
+  });
+  assert.equal(errors.length, 0);
+  assert.ok(config);
+  assert.equal(config?.olostepApiKey, undefined);
+});
+
+runTest('12. Configured Olostep key extracts successfully', () => {
+  const { config, errors } = validateEnv({
+    NODE_ENV: 'development',
+    PORT: '3000',
+    OLOSTEP_API_KEY: 'olo_live_secret_sample_key'
+  });
+  assert.equal(errors.length, 0);
+  assert.ok(config);
+  assert.equal(config?.olostepApiKey, 'olo_live_secret_sample_key');
+});
+
 console.log('================================--------------------');
 console.log(`Environment Test Summary: Passed: ${passedTests}, Failed: ${failedTests}`);
 console.log('----------------------------------------------------');

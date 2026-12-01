@@ -3,11 +3,10 @@ import { cn } from '@/lib/utils';
 import { Check } from 'lucide-react';
 
 interface WorkflowProgressProps {
-  currentStep: 'PR' | 'PO' | 'GRN' | 'STOCK';
+  currentStep: 'PO' | 'GRN' | 'STOCK';
 }
 
 const steps = [
-  { id: 'PR', label: 'PR' },
   { id: 'PO', label: 'PO' },
   { id: 'GRN', label: 'GRN' },
   { id: 'STOCK', label: 'Stock Update' },

@@ -7,16 +7,33 @@ import admin from "firebase-admin";
 import { getFirestore as getAdminFirestore } from "firebase-admin/firestore";
 import { GoogleGenAI } from "@google/genai";
 import { computeRetailInventoryRows } from "./src/utils/inventory";
-import { Product, Stock, StockMovement, PurchaseOrder, GRN } from "./src/types";
+import { ReorderCalculationEngine } from "./src/services/reorderEngine";
+import {
+  Product,
+  Stock,
+  StockMovement,
+  PurchaseOrder,
+  GRN,
+  Supplier,
+  SupplierProductMapping,
+  SalesRecord,
+  SalesInvoice,
+  SalesReturn
+} from "./src/types";
 import { loadConfig } from "./src/server/config/env";
 
 // Load and validate configuration on startup (fail-fast)
 const config = loadConfig();
 
+import { olostepService } from "./server/services/olostepService";
+if (config.olostepApiKey) {
+  olostepService.setApiKey(config.olostepApiKey);
+}
+
 // Use Firebase Client SDK for legacy manual user creation helper.
 import { initializeApp, getApps } from "firebase/app";
 import { getAuth, createUserWithEmailAndPassword, updateProfile, signOut } from "firebase/auth";
-import { getFirestore, doc, setDoc } from "firebase/firestore";
+import { getFirestore, doc, setDoc, getDocs, updateDoc, collection, query, where, addDoc } from "firebase/firestore";
 import fs from "fs";
 
 let firebaseConfig: any;
@@ -514,9 +531,11 @@ async function startServer() {
       let movements: StockMovement[] = [];
       let purchaseOrders: PurchaseOrder[] = [];
       let grns: GRN[] = [];
-      let recommendations: any[] = [];
-      let salesRecords: any[] = [];
-      let salesInvoices: any[] = [];
+      let suppliers: Supplier[] = [];
+      let supplierMappings: SupplierProductMapping[] = [];
+      let salesRecords: SalesRecord[] = [];
+      let salesInvoices: SalesInvoice[] = [];
+      let salesReturns: SalesReturn[] = [];
 
       if (dbRef) {
         const [
@@ -525,27 +544,33 @@ async function startServer() {
           movementsSnap,
           ordersSnap,
           grnsSnap,
-          recsSnap,
+          suppliersSnap,
+          mappingsSnap,
           salesSnap,
-          invoicesSnap
+          invoicesSnap,
+          returnsSnap
         ] = await Promise.all([
           dbRef.collection('products').where('shopId', '==', shopId).get(),
           dbRef.collection('stocks').where('shopId', '==', shopId).get(),
           dbRef.collection('stockMovements').where('shopId', '==', shopId).limit(500).get(),
           dbRef.collection('purchaseOrders').where('shopId', '==', shopId).get(),
           dbRef.collection('grns').where('shopId', '==', shopId).get(),
-          dbRef.collection('reorderRecommendations').where('shopId', '==', shopId).get(),
-          dbRef.collection('salesRecords').where('shopId', '==', shopId).limit(100).get(),
-          dbRef.collection('salesInvoices').where('shopId', '==', shopId).limit(100).get()
+          dbRef.collection('suppliers').where('shopId', '==', shopId).get(),
+          dbRef.collection('supplierProductMappings').where('shopId', '==', shopId).get(),
+          dbRef.collection('salesRecords').where('shopId', '==', shopId).limit(300).get(),
+          dbRef.collection('salesInvoices').where('shopId', '==', shopId).limit(300).get(),
+          dbRef.collection('salesReturns').where('shopId', '==', shopId).limit(300).get()
         ]);
         products = productsSnap.docs.map(d => ({ id: d.id, ...d.data() } as Product));
         stocks = stocksSnap.docs.map(d => ({ id: d.id, ...d.data() } as Stock));
         movements = movementsSnap.docs.map(d => ({ id: d.id, ...d.data() } as StockMovement));
         purchaseOrders = ordersSnap.docs.map(d => ({ id: d.id, ...d.data() } as PurchaseOrder));
         grns = grnsSnap.docs.map(d => ({ id: d.id, ...d.data() } as GRN));
-        recommendations = recsSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-        salesRecords = salesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-        salesInvoices = invoicesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+        suppliers = suppliersSnap.docs.map(d => ({ supplierId: d.id, ...d.data() } as Supplier));
+        supplierMappings = mappingsSnap.docs.map(d => ({ mappingId: d.id, ...d.data() } as SupplierProductMapping));
+        salesRecords = salesSnap.docs.map(d => ({ id: d.id, ...d.data() } as unknown as SalesRecord));
+        salesInvoices = invoicesSnap.docs.map(d => ({ id: d.id, ...d.data() } as SalesInvoice));
+        salesReturns = returnsSnap.docs.map(d => ({ id: d.id, ...d.data() } as SalesReturn));
       } else {
         const [
           pDocs,
@@ -553,27 +578,33 @@ async function startServer() {
           mDocs,
           poDocs,
           grnDocs,
-          recDocs,
+          supDocs,
+          mapDocs,
           srDocs,
-          invDocs
+          invDocs,
+          retDocs
         ] = await Promise.all([
           queryShopCollectionRest(token, 'products', shopId, 300),
           queryShopCollectionRest(token, 'stocks', shopId, 300),
           queryShopCollectionRest(token, 'stockMovements', shopId, 500),
           queryShopCollectionRest(token, 'purchaseOrders', shopId, 150),
           queryShopCollectionRest(token, 'grns', shopId, 150),
-          queryShopCollectionRest(token, 'reorderRecommendations', shopId, 150),
-          queryShopCollectionRest(token, 'salesRecords', shopId, 100),
-          queryShopCollectionRest(token, 'salesInvoices', shopId, 100)
+          queryShopCollectionRest(token, 'suppliers', shopId, 150),
+          queryShopCollectionRest(token, 'supplierProductMappings', shopId, 300),
+          queryShopCollectionRest(token, 'salesRecords', shopId, 300),
+          queryShopCollectionRest(token, 'salesInvoices', shopId, 300),
+          queryShopCollectionRest(token, 'salesReturns', shopId, 300)
         ]);
         products = pDocs as Product[];
         stocks = sDocs as Stock[];
         movements = mDocs as StockMovement[];
         purchaseOrders = poDocs as PurchaseOrder[];
         grns = grnDocs as GRN[];
-        recommendations = recDocs;
-        salesRecords = srDocs;
-        salesInvoices = invDocs;
+        suppliers = supDocs as Supplier[];
+        supplierMappings = mapDocs as SupplierProductMapping[];
+        salesRecords = srDocs as SalesRecord[];
+        salesInvoices = invDocs as SalesInvoice[];
+        salesReturns = retDocs as SalesReturn[];
       }
 
       // Compute canonical retail inventory summary & per-product rows (SSOT parity with Inventory Dashboard & POS)
@@ -585,6 +616,25 @@ async function startServer() {
         pos: purchaseOrders,
         grns
       });
+
+      // Compute deterministic live reorder recommendations including finalized POS sales & active supplier mapping
+      const liveRecommendations = ReorderCalculationEngine.calculateRecommendations(
+        products,
+        stocks,
+        salesRecords,
+        supplierMappings,
+        suppliers,
+        purchaseOrders,
+        15,
+        shopId,
+        movements,
+        grns,
+        { salesInvoices, salesReturns }
+      );
+
+      const finalizedInvoices = salesInvoices.filter(
+        inv => !(inv as any).isDeleted && String(inv.invoiceStatus || '').toUpperCase() === 'FINALIZED'
+      );
 
       const shopContext = {
         inventorySummary,
@@ -613,18 +663,27 @@ async function startServer() {
             reorderLevel: r.reorderLevel,
             status: r.reorderStatusLabel
           })),
-        recommendations: recommendations.slice(0, 40),
+        reorderSummary: {
+          needsReorderCount: liveRecommendations.filter(r => r.status === 'NEEDS_REORDER').length,
+          atRiskCount: liveRecommendations.filter(r => r.status === 'AT_RISK').length,
+          sufficientStockCount: liveRecommendations.filter(r => r.status === 'SUFFICIENT_STOCK').length,
+          insufficientSalesDataCount: liveRecommendations.filter(r => r.status === 'INSUFFICIENT_SALES_DATA').length
+        },
+        recommendations: liveRecommendations
+          .filter(r => r.status === 'NEEDS_REORDER' || r.status === 'AT_RISK')
+          .slice(0, 50),
         purchaseOrders: purchaseOrders.slice(0, 30).map(po => ({
           poNumber: po.poNumber,
           status: po.status,
+          vendorName: po.vendorName,
           totalAmount: po.totalAmount,
           createdAt: po.createdAt,
           itemsCount: po.items?.length || 0
         })),
         recentSalesSummary: {
           salesRecordsCount: salesRecords.length,
-          posInvoicesCount: salesInvoices.length,
-          recentInvoicesTotal: salesInvoices.reduce((sum, inv) => sum + (Number(inv.grandTotal) || 0), 0),
+          posInvoicesCount: finalizedInvoices.length,
+          recentInvoicesTotal: finalizedInvoices.reduce((sum, inv) => sum + (Number(inv.grandTotal) || 0), 0),
           recentSalesSample: salesRecords.slice(0, 25)
         }
       };
@@ -658,7 +717,9 @@ ${JSON.stringify(shopContext, null, 2)}`;
         reply: response.text || "I'm sorry, I couldn't generate a response based on your shop data.",
         groundingSummary: {
           productsCount: inventorySummary.totalActiveProducts,
-          recommendationsCount: recommendations.length,
+          recommendationsCount: liveRecommendations.filter(
+            r => r.status === 'NEEDS_REORDER' || r.status === 'AT_RISK'
+          ).length,
           activeOrdersCount: purchaseOrders.filter(
             po => !['FULLY_RECEIVED', 'RECEIVED', 'CANCELLED', 'CLOSED', 'REJECTED'].includes(po.status)
           ).length
@@ -679,6 +740,340 @@ ${JSON.stringify(shopContext, null, 2)}`;
         });
       }
       return res.status(500).json({ error: msg || "Internal server error during AI generation" });
+    }
+  });
+
+  // Shop User Authentication Middleware for Kirana Operations
+  const verifyShopUser = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ error: "Unauthorized: Missing or invalid token" });
+    }
+
+    const token = authHeader.split('Bearer ')[1];
+    try {
+      let verifiedUser: { uid: string; email?: string };
+      try {
+        verifiedUser = await verifyFirebaseIdToken(token);
+      } catch (authErr: any) {
+        return res.status(401).json({ error: authErr?.message || "Unauthorized: Invalid token" });
+      }
+
+      const useAdminFirestore = initializeAdminSdk();
+      const dbRef = useAdminFirestore
+        ? getAdminFirestore(admin.app(), firebaseConfig?.firestoreDatabaseId || "(default)")
+        : null;
+
+      let userData: Record<string, any> | null = null;
+      if (dbRef) {
+        const userDoc = await dbRef.collection('users').doc(verifiedUser.uid).get();
+        userData = userDoc.exists ? (userDoc.data() as Record<string, any>) : null;
+      } else {
+        userData = await getUserDocRest(token, verifiedUser.uid);
+      }
+
+      if (!userData) {
+        return res.status(403).json({ error: "Forbidden: User profile not found" });
+      }
+
+      const shopId = userData.shopId;
+      if (!shopId) {
+        return res.status(400).json({ error: "Bad Request: User is not associated with any shop" });
+      }
+
+      (req as any).user = {
+        uid: verifiedUser.uid,
+        email: verifiedUser.email,
+        shopId,
+        role: userData.role || 'STAFF',
+        name: userData.name || userData.username || verifiedUser.email || 'User'
+      };
+      return next();
+    } catch (err: any) {
+      console.error("verifyShopUser error:", err);
+      return res.status(500).json({ error: "Internal authentication error" });
+    }
+  };
+
+  // Olostep Supplier Intelligence endpoints
+  app.get("/api/supplier-intelligence/status", (_req, res) => {
+    return res.status(200).json({
+      isConfigured: olostepService.isConfigured(),
+      service: "Olostep Live Web Data",
+      endpoints: ["/v1/answers", "/v1/searches", "/v1/scrapes"]
+    });
+  });
+
+  app.post("/api/supplier-intelligence/research", verifyShopUser, async (req, res) => {
+    try {
+      const user = (req as any).user;
+      const { productId, productName, brand, sku, category, uom, packSize, location, forceFresh } = req.body || {};
+
+      if (!productName || typeof productName !== 'string' || !productName.trim()) {
+        return res.status(400).json({ error: "Product name is required for supplier research." });
+      }
+
+      const result = await olostepService.researchSuppliers({
+        shopId: user.shopId,
+        productId: productId ? String(productId).trim() : undefined,
+        productName: productName.trim(),
+        brand: brand ? String(brand).trim() : undefined,
+        sku: sku ? String(sku).trim() : undefined,
+        category: category ? String(category).trim() : undefined,
+        uom: uom ? String(uom).trim() : undefined,
+        packSize: typeof packSize === 'number' ? packSize : (packSize ? parseInt(String(packSize), 10) : undefined),
+        location: location ? String(location).trim() : undefined,
+        forceFresh: Boolean(forceFresh)
+      });
+
+      return res.status(200).json(result);
+    } catch (err: any) {
+      console.error("Supplier research endpoint error:", err);
+      return res.status(500).json({ error: err?.message || "Internal error during supplier research" });
+    }
+  });
+
+  app.post("/api/supplier-intelligence/scrape", verifyShopUser, async (req, res) => {
+    try {
+      const user = (req as any).user;
+      const { url } = req.body || {};
+      if (!url || typeof url !== 'string') {
+        return res.status(400).json({ error: "Source URL is required." });
+      }
+
+      const result = await olostepService.scrapeSourceUrl(url, user.shopId);
+      return res.status(200).json(result);
+    } catch (err: any) {
+      console.error("Scrape endpoint error:", err);
+      return res.status(500).json({ error: err?.message || "Internal error during source inspection" });
+    }
+  });
+
+  app.get("/api/supplier-intelligence/trace", verifyShopUser, (req, res) => {
+    const user = (req as any).user;
+    const traces = olostepService.getRecentTraces(user.shopId);
+    return res.status(200).json({ traces });
+  });
+
+  app.post("/api/supplier-intelligence/approve-mapping", verifyShopUser, async (req, res) => {
+    try {
+      const user = (req as any).user;
+      const payload = req.body;
+
+      if (!payload || !payload.productId) {
+        return res.status(400).json({ error: "Invalid approval payload. Product ID is required." });
+      }
+
+      // Strict role check: Owner or Manager only
+      const role = String(user.role || '').toUpperCase();
+      if (role !== 'OWNER' && role !== 'MANAGER' && role !== 'ADMIN') {
+        return res.status(403).json({ error: "Forbidden: Only Shop Owners and Managers can approve supplier mappings." });
+      }
+
+      // Enforce tenant isolation
+      if (payload.shopId && payload.shopId !== user.shopId) {
+        return res.status(403).json({ error: `Cross-shop access denied: user belongs to shop ${user.shopId}` });
+      }
+      payload.shopId = user.shopId;
+
+      const useAdminFirestore = initializeAdminSdk();
+      const dbRef = useAdminFirestore
+        ? getAdminFirestore(admin.app(), firebaseConfig?.firestoreDatabaseId || "(default)")
+        : null;
+
+      // Deterministic DB services adapter
+      const dbServices = {
+        findSupplierByNameOrPhone: async (shopId: string, name: string, phone: string): Promise<Supplier | null> => {
+          if (dbRef) {
+            const nameSnap = await dbRef.collection('suppliers')
+              .where('shopId', '==', shopId)
+              .where('supplierName', '==', name.trim())
+              .get();
+            if (!nameSnap.empty) {
+              const d = nameSnap.docs[0];
+              return { supplierId: d.id, ...d.data() } as Supplier;
+            }
+            const phoneSnap = await dbRef.collection('suppliers')
+              .where('shopId', '==', shopId)
+              .where('phone', '==', phone.trim())
+              .get();
+            if (!phoneSnap.empty) {
+              const d = phoneSnap.docs[0];
+              return { supplierId: d.id, ...d.data() } as Supplier;
+            }
+          } else if (adminDb) {
+            const nameQ = query(
+              collection(adminDb, 'suppliers'),
+              where('shopId', '==', shopId),
+              where('supplierName', '==', name.trim())
+            );
+            const nameSnap = await getDocs(nameQ);
+            if (!nameSnap.empty) {
+              const d = nameSnap.docs[0];
+              return { supplierId: d.id, ...d.data() } as Supplier;
+            }
+            const phoneQ = query(
+              collection(adminDb, 'suppliers'),
+              where('shopId', '==', shopId),
+              where('phone', '==', phone.trim())
+            );
+            const phoneSnap = await getDocs(phoneQ);
+            if (!phoneSnap.empty) {
+              const d = phoneSnap.docs[0];
+              return { supplierId: d.id, ...d.data() } as Supplier;
+            }
+          }
+          return null;
+        },
+
+        createSupplier: async (shopId: string, data: any, actor: any): Promise<string> => {
+          const now = new Date().toISOString();
+          if (dbRef) {
+            const docRef = dbRef.collection('suppliers').doc();
+            await docRef.set({
+              ...data,
+              supplierId: docRef.id,
+              shopId,
+              isActive: true,
+              createdAt: now,
+              updatedAt: now,
+              createdBy: actor.uid,
+              updatedBy: actor.uid
+            });
+            return docRef.id;
+          } else if (adminDb) {
+            const colRef = collection(adminDb, 'suppliers');
+            const newDoc = doc(colRef);
+            await setDoc(newDoc, {
+              ...data,
+              supplierId: newDoc.id,
+              shopId,
+              isActive: true,
+              createdAt: now,
+              updatedAt: now,
+              createdBy: actor.uid,
+              updatedBy: actor.uid
+            });
+            return newDoc.id;
+          }
+          return `mock_sup_${Date.now()}`;
+        },
+
+        findActiveMapping: async (shopId: string, supplierId: string, productId: string): Promise<SupplierProductMapping | null> => {
+          if (dbRef) {
+            const snap = await dbRef.collection('supplierProductMappings')
+              .where('shopId', '==', shopId)
+              .where('supplierId', '==', supplierId)
+              .where('productId', '==', productId)
+              .where('isActive', '==', true)
+              .get();
+            if (!snap.empty) {
+              const d = snap.docs[0];
+              return { mappingId: d.id, ...d.data() } as SupplierProductMapping;
+            }
+          } else if (adminDb) {
+            const q = query(
+              collection(adminDb, 'supplierProductMappings'),
+              where('shopId', '==', shopId),
+              where('supplierId', '==', supplierId),
+              where('productId', '==', productId),
+              where('isActive', '==', true)
+            );
+            const snap = await getDocs(q);
+            if (!snap.empty) {
+              const d = snap.docs[0];
+              return { mappingId: d.id, ...d.data() } as SupplierProductMapping;
+            }
+          }
+          return null;
+        },
+
+        addMapping: async (shopId: string, data: any, actor: any): Promise<{ mappingId: string }> => {
+          const now = new Date().toISOString();
+          if (data.isPreferred) {
+            if (dbRef) {
+              const prefSnap = await dbRef.collection('supplierProductMappings')
+                .where('shopId', '==', shopId)
+                .where('productId', '==', data.productId)
+                .where('isPreferred', '==', true)
+                .get();
+              for (const d of prefSnap.docs) {
+                await d.ref.update({ isPreferred: false, updatedAt: now, updatedBy: actor.uid });
+              }
+            } else if (adminDb) {
+              const prefQ = query(
+                collection(adminDb, 'supplierProductMappings'),
+                where('shopId', '==', shopId),
+                where('productId', '==', data.productId),
+                where('isPreferred', '==', true)
+              );
+              const prefSnap = await getDocs(prefQ);
+              for (const d of prefSnap.docs) {
+                await updateDoc(d.ref, { isPreferred: false, updatedAt: now, updatedBy: actor.uid });
+              }
+            }
+          }
+
+          if (dbRef) {
+            const mapRef = dbRef.collection('supplierProductMappings').doc();
+            await mapRef.set({
+              ...data,
+              mappingId: mapRef.id,
+              shopId,
+              createdAt: now,
+              updatedAt: now,
+              createdBy: actor.uid,
+              createdByName: actor.name || actor.email || 'Manager/Owner',
+              updatedBy: actor.uid,
+              updatedByName: actor.name || actor.email || 'Manager/Owner'
+            });
+            return { mappingId: mapRef.id };
+          } else if (adminDb) {
+            const mapRef = doc(collection(adminDb, 'supplierProductMappings'));
+            await setDoc(mapRef, {
+              ...data,
+              mappingId: mapRef.id,
+              shopId,
+              createdAt: now,
+              updatedAt: now,
+              createdBy: actor.uid,
+              createdByName: actor.name || actor.email || 'Manager/Owner',
+              updatedBy: actor.uid,
+              updatedByName: actor.name || actor.email || 'Manager/Owner'
+            });
+            return { mappingId: mapRef.id };
+          }
+
+          return { mappingId: `map_${Date.now()}` };
+        },
+
+        logAudit: async (shopId: string, action: string, targetType: string, targetId: string, details: string, actor: any, metadata?: any): Promise<void> => {
+          const auditPayload = {
+            shopId,
+            action,
+            recordType: targetType,
+            recordId: targetId,
+            details,
+            userId: actor.uid,
+            userName: actor.name || actor.email || 'User',
+            userRole: actor.role || 'OWNER',
+            metadata: metadata || {},
+            timestamp: new Date().toISOString()
+          };
+          if (dbRef) {
+            await dbRef.collection('audit_logs').add(auditPayload);
+          } else if (adminDb) {
+            await addDoc(collection(adminDb, 'audit_logs'), auditPayload);
+          }
+        }
+      };
+
+      const result = await olostepService.approveSupplierMapping(payload, user, dbServices);
+      return res.status(200).json(result);
+    } catch (err: any) {
+      console.error("Approve mapping error:", err);
+      const status = err?.message?.includes('Unauthorized') || err?.message?.includes('Forbidden') ? 403 : 400;
+      return res.status(status).json({ error: err?.message || "Failed to approve supplier mapping" });
     }
   });
 

@@ -1260,11 +1260,21 @@ export function isActiveCatalogProduct(product: Product): boolean {
 }
 
 export function getRetailReorderThreshold(product: Product): number {
-  if (product.reorderLevel !== undefined && product.reorderLevel !== null && Number.isFinite(Number(product.reorderLevel))) {
-    return Math.max(0, Number(product.reorderLevel));
+  const parseThreshold = (raw: unknown): number | null => {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw === 'string' && raw.trim() === '') return null;
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num < 0) return null;
+    return num;
+  };
+
+  const explicitReorder = parseThreshold(product.reorderLevel);
+  if (explicitReorder !== null) {
+    return explicitReorder;
   }
-  if (product.minStockLevel !== undefined && product.minStockLevel !== null && Number.isFinite(Number(product.minStockLevel))) {
-    return Math.max(0, Number(product.minStockLevel));
+  const explicitMin = parseThreshold(product.minStockLevel);
+  if (explicitMin !== null) {
+    return explicitMin;
   }
   return 10;
 }

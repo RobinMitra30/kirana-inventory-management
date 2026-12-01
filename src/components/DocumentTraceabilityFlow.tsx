@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { 
-  PRService, 
   POService, 
   DeliveryChallanService, 
   GRNService, 
@@ -9,7 +8,6 @@ import {
 } from '@/services/store';
 import { 
   DeliveryChallan, 
-  PurchaseRequisition, 
   PurchaseOrder, 
   GRN, 
   StockMovement, 
@@ -61,7 +59,6 @@ interface DocumentTraceabilityFlowProps {
 export function DocumentTraceabilityFlow({ challan, className = '' }: DocumentTraceabilityFlowProps) {
   const navigate = useNavigate();
 
-  const [prs, setPrs] = useState<PurchaseRequisition[]>([]);
   const [pos, setPos] = useState<PurchaseOrder[]>([]);
   const [allChallans, setAllChallans] = useState<DeliveryChallan[]>([]);
   const [grns, setGrns] = useState<GRN[]>([]);
@@ -81,14 +78,12 @@ export function DocumentTraceabilityFlow({ challan, className = '' }: DocumentTr
   } | null>(null);
 
   useEffect(() => {
-    const unsubPR = PRService.subscribe(setPrs);
     const unsubPO = POService.subscribe(setPos);
     const unsubDC = DeliveryChallanService.subscribe(setAllChallans);
     const unsubGRN = GRNService.subscribe(setGrns);
     const unsubMov = MovementService.subscribe(setMovements);
 
     return () => {
-      unsubPR();
       unsubPO();
       unsubDC();
       unsubGRN();
@@ -108,12 +103,6 @@ export function DocumentTraceabilityFlow({ challan, className = '' }: DocumentTr
     (challan.poId && p.id === challan.poId) || 
     (challan.poNumber && p.poNumber === challan.poNumber) ||
     p.items?.some(i => i.productId && challan.items?.some(ci => ci.productId === i.productId))
-  );
-
-  const linkedPR = prs.find(r => 
-    (challan.prId && r.id === challan.prId) ||
-    (linkedPO?.prId && r.id === linkedPO.prId) ||
-    r.projectId === challan.projectId
   );
 
   const vendorDC = challan.dcType === DCType.VENDOR 
@@ -361,34 +350,10 @@ export function DocumentTraceabilityFlow({ challan, className = '' }: DocumentTr
     }
   ];
 
-  // Vendor Delivery Challan Flow Nodes (REQ -> PR -> PO -> Vendor DC -> GRN -> Inventory)
+  // Vendor Delivery Challan Flow Nodes (PO -> Vendor DC -> GRN -> Inventory)
   const vendorFlowNodes = [
     {
-      step: '1. REQ',
-      label: 'Material Requisition (REQ)',
-      code: linkedPR?.linkedMrNumber || 'REQ',
-      docId: undefined,
-      status: 'APPROVED',
-      isAvailable: true,
-      icon: FileText,
-      color: 'border-blue-200 bg-blue-50/50 text-blue-900',
-      badgeColor: 'bg-blue-100 text-blue-800',
-      action: () => navigate('/requisitions')
-    },
-    {
-      step: '2. PR',
-      label: 'Purchase Requisition (PR)',
-      code: linkedPR ? (linkedPR.prNumber || `PR #${linkedPR.id.slice(0, 8)}`) : 'Pending PR',
-      docId: linkedPR?.id,
-      status: linkedPR ? (linkedPR.status || 'APPROVED') : 'N/A',
-      isAvailable: !!linkedPR,
-      icon: FileText,
-      color: 'border-indigo-200 bg-indigo-50/50 text-indigo-900',
-      badgeColor: 'bg-indigo-100 text-indigo-800',
-      action: () => linkedPR && navigate(`/purchase-requisitions/${linkedPR.id}`)
-    },
-    {
-      step: '3. PO',
+      step: '1. PO',
       label: 'Purchase Order (PO)',
       code: linkedPO ? linkedPO.poNumber : (challan.poNumber || 'Pending PO'),
       docId: linkedPO?.id,
@@ -400,7 +365,7 @@ export function DocumentTraceabilityFlow({ challan, className = '' }: DocumentTr
       action: () => navigate('/orders')
     },
     {
-      step: '4. Vendor DC',
+      step: '2. Vendor DC',
       label: 'Vendor Delivery Challan',
       code: challan.dcNumber,
       docId: challan.id,
@@ -412,7 +377,7 @@ export function DocumentTraceabilityFlow({ challan, className = '' }: DocumentTr
       action: () => navigate(`/delivery-challans/${challan.id}`)
     },
     {
-      step: '5. GRN',
+      step: '3. GRN',
       label: 'Goods Receipt Note (GRN)',
       code: warehouseGRN ? warehouseGRN.grnNumber : (siteGRN ? siteGRN.grnNumber : 'Pending GRN'),
       docId: warehouseGRN?.id || siteGRN?.id,
@@ -424,7 +389,7 @@ export function DocumentTraceabilityFlow({ challan, className = '' }: DocumentTr
       action: () => navigate('/grns')
     },
     {
-      step: '6. Inventory',
+      step: '4. Inventory',
       label: 'Warehouse Inventory Stock',
       code: warehouseGRN || siteGRN ? 'Stock Updated' : 'In Transit',
       docId: challan.projectId,
@@ -454,7 +419,7 @@ export function DocumentTraceabilityFlow({ challan, className = '' }: DocumentTr
               <CardDescription className="text-xs text-slate-500 mt-0.5">
                 {isVendorReturn 
                   ? 'Complete end-to-end Return & Replacement lifecycle. Click any document node to inspect.' 
-                  : 'Complete end-to-end lifecycle from PR to Site Inventory. Click any document to view details.'}
+                  : 'Complete end-to-end lifecycle from Purchase Order to Inventory. Click any document to view details.'}
               </CardDescription>
             </div>
 
@@ -604,27 +569,7 @@ export function DocumentTraceabilityFlow({ challan, className = '' }: DocumentTr
                 ))}
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3">
-                {/* PR Link */}
-                <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-100 flex items-center justify-between">
-                  <div>
-                    <p className="text-[10px] font-bold text-slate-400 uppercase">Purchase Requisition</p>
-                    <p className="text-xs font-bold text-slate-800 font-mono mt-0.5">
-                      {linkedPR ? (linkedPR.prNumber || linkedPR.id.slice(0, 8)) : 'Not Linked'}
-                    </p>
-                  </div>
-                  {linkedPR && (
-                    <Button 
-                      size="sm" 
-                      variant="ghost" 
-                      onClick={() => navigate(`/purchase-requisitions/${linkedPR.id}`)}
-                      className="h-7 text-xs text-blue-600 font-semibold hover:bg-blue-50 px-2"
-                    >
-                      View
-                    </Button>
-                  )}
-                </div>
-
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 {/* PO Link */}
                 <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-100 flex items-center justify-between">
                   <div>

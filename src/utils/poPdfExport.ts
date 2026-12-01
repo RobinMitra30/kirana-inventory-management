@@ -2,6 +2,7 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { PurchaseOrder, Project, Vendor, Product } from '../types';
 import { formatDateIndian } from "@/utils/dateFormatter";
+import { resolveVendorOrSupplier } from './displayHelpers';
 
 export type PdfLayout = '1' | '2' | '4';
 
@@ -115,7 +116,7 @@ const renderSinglePo = (
   primaryColor: [number, number, number]
 ) => {
   const proj = projects.find(p => p.id === po.projectId);
-  const vend = vendors.find(v => v.id === po.vendorId);
+  const vend = resolveVendorOrSupplier(po.vendorId, vendors, [], po.vendorName);
   
   const isDraft = po.status === 'DRAFT';
   const isPendingApproval = po.status === 'PENDING' || po.status === 'PRICE_VERIFICATION_REQUIRED';
@@ -380,7 +381,7 @@ const renderCompactPo = (
   startY: number
 ) => {
   const proj = projects.find(p => p.id === po.projectId);
-  const vend = vendors.find(v => v.id === po.vendorId);
+  const vend = resolveVendorOrSupplier(po.vendorId, vendors, [], po.vendorName);
   
   const isDraft = po.status === 'DRAFT';
   const isPendingApproval = po.status === 'PENDING' || po.status === 'PRICE_VERIFICATION_REQUIRED';
@@ -600,7 +601,7 @@ const renderQuarterPo = (
 ) => {
   const { po, items, pageNum, totalPages } = block;
   const proj = projects.find(p => p.id === po.projectId);
-  const vend = vendors.find(v => v.id === po.vendorId);
+  const vend = resolveVendorOrSupplier(po.vendorId, vendors, [], po.vendorName);
   
   const isDraft = po.status === 'DRAFT';
   const isPendingApproval = po.status === 'PENDING' || po.status === 'PRICE_VERIFICATION_REQUIRED';

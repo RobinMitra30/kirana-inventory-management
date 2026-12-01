@@ -217,6 +217,8 @@ export interface Product {
   gstPercent?: number;
   openingStock?: number;
   supplierName?: string;
+  supplierId?: string;
+  preferredSupplierId?: string;
   status?: string;
   barcode?: string;
   hsnCode?: string;
@@ -325,88 +327,7 @@ export interface LineItem {
   pendingQty?: number;
 }
 
-export interface PRComment {
-  id: string;
-  userId: string;
-  userName: string;
-  text: string;
-  type: 'INTERNAL' | 'APPROVAL' | 'REJECTION' | 'CHANGE_REQUEST';
-  createdAt: string;
-}
 
-export interface PRAttachment {
-  name: string;
-  url: string;
-  type: string;
-  uploadedAt: string;
-}
-
-export interface MaterialRequisition {
-  id: string;
-  rqNumber: string;
-  projectId: string;
-  projectName: string;
-  requesterId: string;
-  requesterName: string;
-  status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'ISSUED';
-  items: {
-    productId: string;
-    productName: string;
-    size?: string;
-    quantityRequested: number;
-    quantityIssued?: number;
-  }[];
-  remarks?: string;
-  approvedBy?: string;
-  createdAt: string;
-  updatedAt?: string;
-}
-
-export interface PRAuditLog {
-  id: string;
-  field: string;
-  oldValue: any;
-  newValue: any;
-  userId: string;
-  userName: string;
-  timestamp: string;
-  reason?: string;
-}
-
-export interface PurchaseRequisition {
-  id?: string;
-  projectId: string;
-  projectName?: string;
-  site?: string;
-  boqReference?: string;
-  requesterId: string;
-  requesterName?: string;
-  vendorId?: string;
-  linkedMrId?: string;
-  linkedMrNumber?: string;
-  status: 'DRAFT' | 'UNDER_REVIEW' | 'PM_APPROVED' | 'ADMIN_APPROVED' | 'REJECTED' | 'CONVERTED_TO_PO' | 'CHANGES_REQUESTED' | 'PENDING_APPROVAL' | 'WAREHOUSE_ISSUED' | 'PARTIALLY_FULFILLED' | 'FULFILLED' | 'PARTIALLY_DELIVERED' | string;
-  items: LineItem[];
-  urgency: 'LOW' | 'MEDIUM' | 'HIGH' | 'EMERGENCY';
-  requiredDate?: string;
-  priority?: 'LOW' | 'MEDIUM' | 'HIGH' | 'URGENT';
-  reason?: string;
-  approverId?: string;
-  pmApproverId?: string;
-  adminApproverId?: string;
-  remarks?: string;
-  createdAt: string;
-  updatedAt?: string;
-  history?: Array<{
-    status: string;
-    userId: string;
-    userName: string;
-    timestamp: string;
-    notes?: string;
-  }>;
-  auditLogs?: PRAuditLog[];
-  comments?: PRComment[];
-  attachments?: PRAttachment[];
-}
 
 export interface POLineItem {
   productId: string;
@@ -446,6 +367,7 @@ export interface PurchaseOrder {
   prId?: string;
   linkedMrNumber?: string;
   vendorId: string;
+  vendorName?: string;
   projectId: string;
   shopId?: string;
   status: 'DRAFT' | 'PENDING' | 'PRICE_VERIFICATION_REQUIRED' | 'APPROVED' | 'SHIPPED' | 'PARTIAL_RECEIVED' | 'PARTIALLY_RECEIVED' | 'FULLY_RECEIVED' | 'RECEIVED' | 'CLOSED' | 'REJECTED' | 'CANCELLED' | 'VOIDED';
@@ -1288,16 +1210,18 @@ export interface SupplierProductMapping {
   supplierId: string;
   productId: string;
   supplierProductCode?: string;
-  purchasePrice: number;
+  purchasePrice?: number | null;
   packSize: number;
-  minimumOrderQuantity: number;
-  leadTimeDays: number;
+  minimumOrderQuantity?: number | null;
+  leadTimeDays?: number | null;
   isPreferred: boolean;
   isActive: boolean;
   createdAt: string;
   updatedAt: string;
   createdBy?: string;
+  createdByName?: string;
   updatedBy?: string;
+  updatedByName?: string;
 }
 
 export interface SalesImport {
@@ -1407,6 +1331,10 @@ export interface AuditLogEvent {
     | 'SUPPLIER_CREATED' 
     | 'SUPPLIER_UPDATED' 
     | 'SUPPLIER_DEACTIVATED' 
+    | 'SUPPLIER_MAPPING_CREATED'
+    | 'SUPPLIER_MAPPING_UPDATED'
+    | 'SUPPLIER_MAPPING_DEACTIVATED'
+    | 'PREFERRED_SUPPLIER_UPDATED'
     | 'REORDER_GENERATED' 
     | 'REORDER_APPROVED' 
     | 'REORDER_REJECTED' 
@@ -1509,5 +1437,130 @@ export interface SalesReturn {
   totalRefundAmount: number;
   processedBy: string;
   createdAt: string;
+}
+
+// ==========================================
+// LIVE SUPPLIER INTELLIGENCE (OLOSTEP-POWERED)
+// ==========================================
+
+export type FieldVerificationStatus = 'VERIFIED' | 'UNVERIFIED' | 'NOT_FOUND';
+
+export type SupplierVerificationCategory = 
+  | 'VERIFIED_INFORMATION' 
+  | 'PARTIALLY_VERIFIED' 
+  | 'INSUFFICIENT_EVIDENCE';
+
+export interface SupplierResearchSource {
+  title: string;
+  url: string;
+  snippet?: string;
+  domain?: string;
+}
+
+export interface StructuredSupplierCandidate {
+  candidateId: string;
+  supplierName: string;
+  officialWebsite?: string | null;
+  productPageUrl?: string | null;
+  productMatchDescription: string;
+  listedPrice: number | null;
+  currency: string;
+  priceType: 'PUBLIC_LISTED' | 'ESTIMATED_WHOLESALE' | 'NOT_FOUND';
+  packSize: number | null;
+  minimumOrderQuantity: number | null;
+  publishedLeadTime: string | null;
+  publishedDeliveryArea: string | null;
+  contactPhone: string | null;
+  contactEmail: string | null;
+  businessAddress: string | null;
+  sourceUrls: SupplierResearchSource[];
+  researchTimestamp: string;
+  fieldVerification: {
+    supplierName: FieldVerificationStatus;
+    productMatch: FieldVerificationStatus;
+    listedPrice: FieldVerificationStatus;
+    packSize: FieldVerificationStatus;
+    moq: FieldVerificationStatus;
+    leadTime: FieldVerificationStatus;
+    deliveryArea: FieldVerificationStatus;
+    contactInfo: FieldVerificationStatus;
+    sourceValidity: FieldVerificationStatus;
+  };
+  verificationCategory: SupplierVerificationCategory;
+  validationReasons: string[];
+  isExistingSupplier?: boolean;
+  existingSupplierId?: string;
+}
+
+export type SupplierResearchOutcomeStatus =
+  | 'SUCCESS'
+  | 'API_KEY_MISSING'
+  | 'AUTH_FAILURE'
+  | 'QUOTA_EXHAUSTED'
+  | 'PROVIDER_TIMEOUT'
+  | 'ZERO_SEARCH_RESULTS'
+  | 'NO_RELEVANT_RESULTS'
+  | 'EXTRACTION_FAILED'
+  | 'NO_RESULTS'
+  | 'FAILED';
+
+export interface SupplierResearchTrace {
+  id: string;
+  shopId: string;
+  query: string;
+  toolUsed: 'answers' | 'searches' | 'scrapes' | 'searches+scrapes' | 'searches+answers';
+  endpointsCalled?: string[];
+  httpStatus?: number;
+  durationMs?: number;
+  providerRequestId?: string | null;
+  searchResultsCount?: number;
+  urlsScraped?: string[];
+  sourcesDiscovered: number;
+  extractedCandidatesCount: number;
+  rejectedCandidatesCount?: number;
+  creditsConsumed?: number | null;
+  sourceUrls: string[];
+  timestamp: string;
+  status: SupplierResearchOutcomeStatus;
+  finalOutcome?: string;
+  productContext: {
+    productId?: string;
+    productName: string;
+    brand?: string;
+    sku?: string;
+    category?: string;
+    uom?: string;
+    packSize?: number;
+    location?: string;
+  };
+  rejectionReasons?: string[];
+  humanApprovalIdentity?: string;
+  humanApprovalTimestamp?: string;
+  mappingActionOutcome?: string;
+}
+
+export interface SupplierMappingApprovalPayload {
+  candidateId: string;
+  shopId: string;
+  productId: string;
+  supplierId?: string;
+  supplierData?: {
+    supplierName: string;
+    phone: string;
+    email?: string;
+    address?: string;
+    city?: string;
+    gstNumber?: string;
+  };
+  mappingData: {
+    supplierProductCode?: string;
+    purchasePrice?: number | null;
+    packSize: number;
+    minimumOrderQuantity?: number | null;
+    leadTimeDays?: number | null;
+    isPreferred: boolean;
+  };
+  approvalNotes?: string;
+  idempotencyKey: string;
 }
 

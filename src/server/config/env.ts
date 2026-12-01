@@ -9,6 +9,7 @@ export interface AppConfig {
   firebaseClientEmail?: string;
   firebasePrivateKey?: string;
   geminiApiKey?: string;
+  olostepApiKey?: string;
 }
 
 export interface ConfigValidationError {
@@ -46,6 +47,9 @@ export function validateEnv(
   // GEMINI_API_KEY (Optional)
   const geminiApiKey = envObj.GEMINI_API_KEY;
 
+  // OLOSTEP_API_KEY (Optional - used for Live Supplier Intelligence)
+  const olostepApiKey = envObj.OLOSTEP_API_KEY;
+
   // Firebase credentials check
   const requireFirebase = options?.requireFirebase ?? (nodeEnv === 'production');
   const firebaseProjectId = envObj.FIREBASE_PROJECT_ID;
@@ -79,6 +83,7 @@ export function validateEnv(
     firebaseClientEmail,
     firebasePrivateKey: rawPrivateKey ? String(rawPrivateKey).replace(/\\n/g, '\n') : undefined,
     geminiApiKey,
+    olostepApiKey,
   };
 
   if (errors.length > 0) {

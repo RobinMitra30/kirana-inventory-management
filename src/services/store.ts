@@ -26,6 +26,7 @@ import {
   filterTenantScoped,
   getCanonicalStockDocId,
   getCandidateStockDocIds,
+  isActiveCatalogProduct,
   matchesShopScope,
   resolveProductIdentity,
   resolveAuthoritativeStockRecord,
@@ -34,7 +35,16 @@ import {
   buildReconciliationPlan,
   ReconciliationPreviewReport
 } from '../utils/inventory';
-import { OperationType, Product, Project, Vendor, Stock, PurchaseRequisition, MaterialRequisition, PurchaseOrder, POApprovalEvent, GRN, GRNLineItem, DailyReport, SiteTask, StockMovement, MovementType, UserProfile, UserRole, ReturnToStore, ReturnToVendor, ProjectReturn, ProjectIssue, MAIN_WAREHOUSE_PROJECT_ID, MDMCategory, MDMSubcategory, MDMMaterialType, MDMUOM, MDMSize, DCType, DCStatus, DeliveryChallan, VendorDeliveryDocument, PaymentRecord, VirtualWarehouseReceipt, PODeletionAudit, Supplier, SupplierProductMapping, SalesImport, SalesRecord, ImportRowError, ReorderApprovalRecord, GoodsReceipt, GoodsReceiptLineItem, AuditLogEvent, ShopNotification, SalesInvoice, SalesReturn, SalesInvoiceLineItem } from '../types';
+import { OperationType, Product, Project, Vendor, Stock, PurchaseOrder, POApprovalEvent, GRN, GRNLineItem, DailyReport, SiteTask, StockMovement, MovementType, UserProfile, UserRole, ReturnToStore, ReturnToVendor, ProjectReturn, ProjectIssue, MAIN_WAREHOUSE_PROJECT_ID, MDMCategory, MDMSubcategory, MDMMaterialType, MDMUOM, MDMSize, DCType, DCStatus, DeliveryChallan, VendorDeliveryDocument, PaymentRecord, VirtualWarehouseReceipt, PODeletionAudit, Supplier, SupplierProductMapping, SalesImport, SalesRecord, ImportRowError, ReorderApprovalRecord, GoodsReceipt, GoodsReceiptLineItem, AuditLogEvent, ShopNotification, SalesInvoice, SalesReturn, SalesInvoiceLineItem } from '../types';
+import {
+  assertAuthorizedMappingAccess,
+  validateAndNormalizeMappingInput,
+  hasDuplicateActiveMapping,
+  partitionApprovalsForSupplierPOs,
+  isSupplierActive,
+  isMappingActive,
+  groupReorderApprovalsBySupplier
+} from './reorderEngine';
 
 export { calculateMovementChange };
 
@@ -561,15 +571,6 @@ export const POService = {
   },
   add: async (po: Omit<PurchaseOrder, 'id'>) => {
     try {
-      if (po.prId) {
-        const existingPoQuery = query(collection(db, 'purchaseOrders'), where('prId', '==', po.prId));
-        const existingPoSnap = await getDocs(existingPoQuery);
-        if (!existingPoSnap.empty) {
-          const existingDoc = existingPoSnap.docs[0];
-          console.warn(`[POService.add] Purchase Order already exists for PR ID ${po.prId}: ${existingDoc.id}`);
-          return existingDoc.id;
-        }
-      }
       const docRef = await addDoc(collection(db, 'purchaseOrders'), cleanObject({
         ...po,
         createdAt: new Date().toISOString()
@@ -927,641 +928,7 @@ export const POService = {
   }
 };
 
-export const PRService = {
-  subscribe: (callback: (reqs: PurchaseRequisition[]) => void) => {
-    return onSnapshot(collection(db, 'purchaseRequisitions'), (snapshot) => {
-      const active = snapshot.docs
-        .map(d => ({ id: d.id, ...d.data() } as PurchaseRequisition))
-        .filter((r: any) => !r.isDeleted);
-      callback(active);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'purchaseRequisitions'));
-  },
-  add: async (pr: Omit<PurchaseRequisition, 'id'>) => {
-    try {
-      const docRef = await addDoc(collection(db, 'purchaseRequisitions'), cleanObject({
-        ...pr,
-        createdAt: new Date().toISOString()
-      }));
-      return docRef.id;
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'purchaseRequisitions');
-      return null;
-    }
-  },
-  update: async (id: string, data: Partial<PurchaseRequisition>) => {
-    try {
-      await updateDoc(doc(db, 'purchaseRequisitions', id), cleanObject({
-        ...data,
-        updatedAt: new Date().toISOString()
-      }));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `purchaseRequisitions/${id}`);
-    }
-  },
-  updateStatus: async (id: string, status: string, userId: string, userName: string, notes?: string) => {
-    try {
-      const prRef = doc(db, 'purchaseRequisitions', id);
-      const prSnap = await getDoc(prRef);
-      if (!prSnap.exists()) throw new Error('PR not found');
-      const pr = prSnap.data() as PurchaseRequisition;
-      const history = (pr.history || []) as any[];
-      
-      const updates: any = {
-        status,
-        updatedAt: new Date().toISOString(),
-        history: [...history, cleanObject({
-          status,
-          userId,
-          userName,
-          timestamp: new Date().toISOString(),
-          notes
-        })]
-      };
 
-      // Set explicit approver IDs based on status transition
-      if (status === 'UNDER_REVIEW') {
-        // No specific approver set yet
-      } else if (status === 'PM_APPROVED') {
-        updates.pmApproverId = userId;
-      } else if (status === 'ADMIN_APPROVED') {
-        updates.adminApproverId = userId;
-        updates.approverId = userId; // Legacy support
-
-        // Core stock check and auto fulfillment logic for approved PRs:
-        let availableStockMap: Record<string, number> = {};
-        let stocksMap: Record<string, any> = {};
-        let stockRefsMap: Record<string, any> = {};
-        
-        const stocksQuery = query(
-          collection(db, 'stocks'),
-          where('projectId', '==', MAIN_WAREHOUSE_PROJECT_ID)
-        );
-        const stocksSnap = await getDocs(stocksQuery);
-        stocksSnap.docs.forEach(d => {
-          const stock = d.data();
-          const pid = stock.productId;
-          const physical = stock.physicalStock ?? stock.quantity ?? 0;
-          const reserved = stock.reservedStock ?? stock.reservedQuantity ?? 0;
-          const available = Math.max(0, physical - reserved);
-          availableStockMap[pid] = available;
-          stocksMap[pid] = stock;
-          stockRefsMap[pid] = d.ref;
-        });
-
-        const challanItems: any[] = [];
-        const poItems: any[] = [];
-        
-        const updatedItems = pr.items.map(item => {
-          const available = availableStockMap[item.productId] || 0;
-          const fulfillmentQty = Math.min(item.quantity, available);
-          const procQty = Math.max(0, item.quantity - fulfillmentQty);
-          
-          if (fulfillmentQty > 0) {
-            challanItems.push({
-              productId: item.productId,
-              productName: item.productName || 'Unknown Product',
-              quantity: fulfillmentQty,
-              uom: item.uom || ''
-            });
-          }
-          
-          if (procQty > 0) {
-            poItems.push({
-              productId: item.productId,
-              quantityOrdered: procQty,
-              quantityReceived: 0,
-              unitPrice: 0
-            });
-          }
-          
-          return {
-            ...item,
-            warehouseFulfillmentQuantity: fulfillmentQty,
-            procurementQuantity: procQty,
-            reservedQty: (item.reservedQty || 0) + fulfillmentQty,
-            issuedQty: item.issuedQty || 0,
-            deliveredQty: item.deliveredQty || 0,
-            pendingQty: item.quantity - (item.deliveredQty || 0)
-          };
-        });
-
-        // Save updated items back with their fulfillment breakdown
-        updates.items = updatedItems;
-
-        // Reserve Stock & Log movements in Warehouse Stocks
-        for (const item of updatedItems) {
-          const fQty = item.warehouseFulfillmentQuantity || 0;
-          if (fQty > 0) {
-            const stockRef = stockRefsMap[item.productId];
-            if (stockRef) {
-              const currentReserved = stocksMap[item.productId]?.reservedStock ?? stocksMap[item.productId]?.reservedQuantity ?? 0;
-              const currentPhysical = stocksMap[item.productId]?.physicalStock ?? stocksMap[item.productId]?.quantity ?? 0;
-              const newReserved = currentReserved + fQty;
-              const newAvailable = Math.max(0, currentPhysical - newReserved);
-              
-              await updateDoc(stockRef, {
-                reservedStock: newReserved,
-                reservedQuantity: newReserved,
-                availableStock: newAvailable,
-                lastUpdated: new Date().toISOString()
-              });
-            } else {
-              const newStockRef = doc(collection(db, 'stocks'));
-              await setDoc(newStockRef, {
-                id: newStockRef.id,
-                productId: item.productId,
-                projectId: MAIN_WAREHOUSE_PROJECT_ID,
-                physicalStock: 0,
-                quantity: 0,
-                reservedStock: fQty,
-                reservedQuantity: fQty,
-                availableStock: -fQty,
-                lastUpdated: new Date().toISOString()
-              });
-            }
-            
-            // Log stock movement for reservation
-            await addDoc(collection(db, 'stockMovements'), cleanObject({
-              productId: item.productId,
-              productName: item.productName || 'Unknown Product',
-              projectId: MAIN_WAREHOUSE_PROJECT_ID,
-              type: MovementType.STOCK_RESERVED,
-              quantity: fQty,
-              currentStock: stocksMap[item.productId]?.physicalStock ?? 0,
-              userId,
-              userName,
-              referenceId: id,
-              referenceType: 'PURCHASE_REQUISITION',
-              remarks: `PR Approval auto-reservation: ${fQty} units`,
-              createdAt: new Date().toISOString()
-            }));
-          }
-        }
-
-        // Generate Internal Delivery Challan for available quantity
-        if (challanItems.length > 0) {
-          const nextDcNo = await DeliveryChallanService.generateNextNumber(DCType.INTERNAL);
-          const newDc: Omit<DeliveryChallan, 'id'> = {
-            dcId: crypto.randomUUID(),
-            dcNumber: nextDcNo,
-            dcType: DCType.INTERNAL,
-            status: DCStatus.APPROVED,
-            projectId: pr.projectId,
-            projectName: pr.projectName || '',
-            source: 'Main Central Warehouse',
-            destination: pr.site || 'Project Site',
-            warehouseId: MAIN_WAREHOUSE_PROJECT_ID,
-            vendorId: pr.vendorId || '',
-            dispatchDate: new Date().toISOString().split('T')[0],
-            expectedDeliveryDate: new Date().toISOString().split('T')[0],
-            vehicleNumber: 'AUTO-GEN',
-            driverName: 'AUTO-GEN',
-            driverMobile: 'N/A',
-            transporter: 'Internal Logistics',
-            remarks: `Auto-generated from approved Purchase Requisition PR-${id?.toUpperCase()}`,
-            createdBy: userName,
-            approvedBy: userName,
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-            prId: id,
-            items: challanItems
-          };
-          await addDoc(collection(db, 'deliveryChallans'), cleanObject(newDc));
-        }
-
-        // Generate Purchase Order only for remaining quantity (procurement quantity)
-        if (poItems.length > 0) {
-          const existingPoQuery = query(collection(db, 'purchaseOrders'), where('prId', '==', id));
-          const existingPoSnap = await getDocs(existingPoQuery);
-          
-          if (existingPoSnap.empty) {
-            const poNum = `PO-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
-            const newPo = {
-              poNumber: poNum,
-              projectId: pr.projectId,
-              vendorId: pr.vendorId || '',
-              prId: id,
-              linkedMrNumber: pr.linkedMrNumber || '',
-              status: 'DRAFT',
-              items: poItems,
-              taxPercent: 0,
-              discountAmount: 0,
-              totalAmount: 0,
-              createdAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString()
-            };
-            await addDoc(collection(db, 'purchaseOrders'), cleanObject(newPo));
-          } else {
-            console.warn(`[PRService.updateStatus] Purchase Order already exists for PR ID ${id}. Skipping creation.`);
-          }
-          updates.status = 'CONVERTED_TO_PO';
-        }
-      }
-
-      await updateDoc(prRef, cleanObject(updates));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `purchaseRequisitions/${id}`);
-    }
-  },
-  updateWithAudit: async (id: string, updates: Partial<PurchaseRequisition>, auditLogs: any[]) => {
-    try {
-      const prRef = doc(db, 'purchaseRequisitions', id);
-      await updateDoc(prRef, cleanObject({
-        ...updates,
-        auditLogs: arrayUnion(...auditLogs.map(log => cleanObject(log))),
-        updatedAt: new Date().toISOString()
-      }));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `purchaseRequisitions/${id}`);
-    }
-  },
-  reserveStock: async (prId: string, userId: string, userName: string) => {
-    try {
-      await runTransaction(db, async (transaction) => {
-        const prRef = doc(db, 'purchaseRequisitions', prId);
-        const prSnap = await transaction.get(prRef);
-        if (!prSnap.exists()) throw new Error('PR not found');
-        const pr = prSnap.data() as PurchaseRequisition;
-
-        let hasUpdates = false;
-        const updatedItems = [...pr.items];
-
-        for (let i = 0; i < updatedItems.length; i++) {
-          const item = updatedItems[i];
-          const stockId = `${MAIN_WAREHOUSE_PROJECT_ID}_${item.productId}`;
-          const stockRef = doc(db, 'stocks', stockId);
-          const stockSnap = await transaction.get(stockRef);
-          
-          if (stockSnap.exists()) {
-            const stock = stockSnap.data();
-            const physicalStock = stock.quantity || 0;
-            const currentReserved = stock.reservedQuantity || 0;
-            const available = Math.max(0, physicalStock - currentReserved);
-            
-            // Fulfillment formula: MIN(warehouseStock, requestedQuantity)
-            const fulfillmentQty = Math.min(available, item.quantity);
-            
-            if (fulfillmentQty > 0) {
-              transaction.update(stockRef, {
-                reservedQuantity: currentReserved + fulfillmentQty,
-                lastUpdated: new Date().toISOString()
-              });
-
-              updatedItems[i] = {
-                ...item,
-                reservedQty: (item.reservedQty || 0) + fulfillmentQty
-              };
-              hasUpdates = true;
-
-              // Log reservation
-              const productSnap = await transaction.get(doc(db, 'products', item.productId));
-              const projectSnap = await transaction.get(doc(db, 'projects', pr.projectId));
-              
-              await logMovement(transaction, {
-                productId: item.productId,
-                projectId: MAIN_WAREHOUSE_PROJECT_ID,
-                type: MovementType.STOCK_RESERVED,
-                quantity: fulfillmentQty,
-                currentStock: physicalStock,
-                userId,
-                userName,
-                referenceId: prId,
-                referenceType: 'PURCHASE_REQUISITION',
-                remarks: `Quantity reserved for PR fulfillment (Part of partial procurement logic)`
-              }, productSnap.exists() ? productSnap.data() as Product : undefined, projectSnap.exists() ? projectSnap.data() as Project : undefined);
-            }
-          }
-        }
-        
-        if (hasUpdates) {
-          transaction.update(prRef, {
-            items: updatedItems,
-            updatedAt: new Date().toISOString()
-          });
-        }
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `PR Stock Reservation Failed`);
-      throw err;
-    }
-  },
-  fulfillFromWarehouse: async (prId: string, userId: string, userName: string) => {
-    try {
-      // Prevent duplicate Delivery Challan / Dispatch by checking existing IDCs
-      const existingDcQuery = query(
-        collection(db, 'deliveryChallans'),
-        where('prId', '==', prId),
-        where('dcType', '==', DCType.INTERNAL)
-      );
-      const existingDcSnap = await getDocs(existingDcQuery);
-      if (!existingDcSnap.empty) {
-        const existingDc = existingDcSnap.docs[0].data();
-        throw new Error(`Delivery Challan (${existingDc.dcNumber || 'IDC'}) already generated for this Requisition. Duplicate dispatch prevented.`);
-      }
-
-      // Pre-generate Internal Delivery Challan Number
-      const idcNumber = await DeliveryChallanService.generateNextNumber(DCType.INTERNAL);
-
-      await runTransaction(db, async (transaction) => {
-        // --- READ PHASE ---
-        const prRef = doc(db, 'purchaseRequisitions', prId);
-        const prSnap = await transaction.get(prRef);
-        if (!prSnap.exists()) throw new Error('PR not found');
-        const pr = prSnap.data() as PurchaseRequisition;
-        
-        const projectSnap = await transaction.get(doc(db, 'projects', pr.projectId));
-        const projectName = projectSnap.exists() ? projectSnap.data().name : 'Unknown Project';
-
-        // Check if already fully issued or completed
-        const allItemsCompleted = pr.items.every(i => i.issueCompleted);
-        if (pr.status === 'WAREHOUSE_ISSUED' || allItemsCompleted) {
-          throw new Error('Materials have already been issued and dispatched from the warehouse.');
-        }
-
-        const itemContexts = [];
-        for (const item of pr.items) {
-          if (item.issueCompleted) continue; // Skip already processed items
-
-          const productRef = doc(db, 'products', item.productId);
-          const productSnap = await transaction.get(productRef);
-          const product = productSnap.exists() ? productSnap.data() as Product : null;
-
-          const whStockId = `${MAIN_WAREHOUSE_PROJECT_ID}_${item.productId}`;
-          const whStockRef = doc(db, 'stocks', whStockId);
-          const whStockSnap = await transaction.get(whStockRef);
-
-          const siteStockId = `${pr.projectId}_${item.productId}`;
-          const siteStockRef = doc(db, 'stocks', siteStockId);
-          const siteStockSnap = await transaction.get(siteStockRef);
-
-          itemContexts.push({
-            item,
-            product,
-            whStockId,
-            whStockRef,
-            whStockSnap,
-            siteStockId,
-            siteStockRef,
-            siteStockSnap
-          });
-        }
-
-        if (itemContexts.length === 0) {
-          throw new Error('No materials pending for warehouse issue.');
-        }
-
-        // --- WRITE PHASE ---
-        let allFulfilled = true;
-        const updatedItems = [...pr.items];
-        const idcItems: Array<{ productId: string; productName: string; quantity: number; uom: string }> = [];
-
-        for (const ctx of itemContexts) {
-          const { item, product, whStockId, whStockRef, whStockSnap, siteStockId, siteStockRef, siteStockSnap } = ctx;
-          if (!product) continue;
-
-          const whStock = whStockSnap.exists() ? whStockSnap.data() : { quantity: 0, reservedQuantity: 0 };
-          const whQty = whStock.quantity || 0;
-          const reserved = whStock.reservedQuantity || whStock.reservedStock || 0;
-          
-          const availableStock = Math.max(0, whQty - reserved);
-          const issueQty = Math.min(availableStock, item.quantity);
-          
-          if (issueQty <= 0) {
-            allFulfilled = false;
-            const itemIndex = updatedItems.findIndex(i => i.productId === item.productId);
-            if (itemIndex > -1) {
-              updatedItems[itemIndex] = {
-                ...updatedItems[itemIndex],
-                issueCompleted: true,
-                issuedQty: 0,
-                warehouseIssuedQty: 0,
-                warehouseFulfillmentQuantity: 0,
-                procurementQuantity: item.quantity,
-                reservedQty: 0,
-                status: 'NO_STOCK',
-                issuedAt: new Date().toISOString(),
-                issuedBy: userName
-              };
-            }
-            continue;
-          }
-
-          if (issueQty < item.quantity) {
-            allFulfilled = false;
-          }
-
-          // 1. Reduce Warehouse Stock, Reserved Qty, Increase Issued Qty & In Transit Qty
-          const newWhQty = whQty - issueQty;
-          const newWhReserved = Math.max(0, reserved - issueQty);
-          const currWhIssued = whStock.issuedQty || 0;
-          const currWhInTransit = whStock.inTransitQty || 0;
-          const newWhIssued = currWhIssued + issueQty;
-          const newWhInTransit = currWhInTransit + issueQty;
-          const newWhAvailable = Math.max(0, newWhQty - newWhReserved);
-
-          transaction.set(whStockRef, {
-            id: whStockId,
-            productId: item.productId,
-            projectId: MAIN_WAREHOUSE_PROJECT_ID,
-            quantity: newWhQty,
-            physicalStock: newWhQty,
-            reservedQuantity: newWhReserved,
-            reservedStock: newWhReserved,
-            availableStock: newWhAvailable,
-            issuedQty: newWhIssued,
-            inTransitQty: newWhInTransit,
-            unitCost: product.unitPrice || 0,
-            inventoryValue: newWhQty * (product.unitPrice || 0),
-            uom: product.uom || '',
-            lastUpdated: new Date().toISOString()
-          }, { merge: true });
-
-          // Note: Site Inventory remains unchanged when Delivery Challan is generated.
-          // Site inventory will be increased when Site GRN completes.
-
-          // Log Warehouse Stock Out / In-Transit Movement Record
-          await logMovement(transaction, {
-            productId: item.productId,
-            projectId: MAIN_WAREHOUSE_PROJECT_ID,
-            type: MovementType.ISSUE_TO_SITE,
-            quantity: -issueQty,
-            currentStock: newWhQty,
-            unitCost: product.unitPrice || 0,
-            userId,
-            userName,
-            referenceId: prId,
-            referenceType: 'PURCHASE_REQUISITION',
-            referenceNumber: pr.id?.slice(0, 8),
-            sourceProjectId: MAIN_WAREHOUSE_PROJECT_ID,
-            sourceProjectName: 'Main Warehouse',
-            destinationProjectId: pr.projectId,
-            destinationProjectName: projectName,
-            remarks: `Warehouse Issue for PR Fulfillment. Internal Delivery Challan ${idcNumber} generated. In Transit Qty +${issueQty}.`
-          }, product, { id: MAIN_WAREHOUSE_PROJECT_ID, name: 'Main Warehouse' } as Project);
-
-          // Update PR Line Item Reserved Qty & Issued Qty
-          const itemIndex = updatedItems.findIndex(i => i.productId === item.productId);
-          if (itemIndex > -1) {
-            const curReserved = item.reservedQty || 0;
-            updatedItems[itemIndex] = {
-              ...updatedItems[itemIndex],
-              issueCompleted: true,
-              issuedQty: issueQty,
-              warehouseIssuedQty: issueQty,
-              warehouseFulfillmentQuantity: issueQty,
-              reservedQty: Math.max(0, curReserved - issueQty),
-              procurementQuantity: Math.max(0, item.quantity - issueQty),
-              status: issueQty >= item.quantity ? 'FULLY_FULFILLED' : (issueQty > 0 ? 'PARTIALLY_FULFILLED' : 'NO_STOCK'),
-              issuedAt: new Date().toISOString(),
-              issuedBy: userName
-            };
-          }
-
-          idcItems.push({
-            productId: item.productId,
-            productName: product.name || 'Material Item',
-            quantity: issueQty,
-            uom: product.uom || 'Units'
-          });
-        }
-
-        // 4. Automatically Create Internal Delivery Challan (IDC)
-        if (idcItems.length > 0) {
-          const idcRef = doc(collection(db, 'deliveryChallans'));
-          const newIDC: Omit<DeliveryChallan, 'id'> = {
-            dcId: crypto.randomUUID(),
-            dcNumber: idcNumber,
-            dcType: DCType.INTERNAL,
-            status: DCStatus.APPROVED,
-            projectId: pr.projectId,
-            projectName: projectName,
-            source: 'Main Warehouse',
-            destination: projectName,
-            warehouseId: MAIN_WAREHOUSE_PROJECT_ID,
-            vendorId: '',
-            prId: prId,
-            dispatchDate: new Date().toISOString().split('T')[0],
-            expectedDeliveryDate: new Date().toISOString().split('T')[0],
-            vehicleNumber: 'INTERNAL-LOGISTICS',
-            driverName: userName || 'Warehouse Supervisor',
-            driverMobile: 'N/A',
-            transporter: 'Internal Warehouse Fleet',
-            remarks: `Auto-generated Internal Delivery Challan on Warehouse Issue for PR ${pr.id?.slice(0, 8)}`,
-            createdBy: userName,
-            approvedBy: userName,
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-            items: idcItems
-          };
-
-          transaction.set(idcRef, cleanObject({ id: idcRef.id, ...newIDC }));
-        }
-
-        // 5. Update PR Status, Items, and Status Timeline History
-        const fullyFulfilled = updatedItems.every(i => (i.procurementQuantity ?? i.quantity) === 0);
-        const partiallyFulfilled = updatedItems.some(i => (i.issuedQty ?? 0) > 0) && !fullyFulfilled;
-        
-        let newStatus = pr.status;
-        if (fullyFulfilled) {
-          newStatus = 'WAREHOUSE_ISSUED';
-        } else if (partiallyFulfilled) {
-          newStatus = 'PARTIALLY_FULFILLED';
-        }
-
-        const historyNote = fullyFulfilled 
-          ? `Fully fulfilled from warehouse inventory. Internal Delivery Challan ${idcNumber} created.` 
-          : `Partially issued from warehouse inventory. Internal Delivery Challan ${idcNumber} created.`;
-        const eventType = fullyFulfilled ? 'WAREHOUSE_FULFILLMENT_COMPLETED' : 'PARTIAL_WAREHOUSE_ISSUE';
-
-        transaction.update(prRef, {
-          items: updatedItems,
-          status: newStatus,
-          updatedAt: new Date().toISOString(),
-          history: arrayUnion({
-            status: eventType,
-            userId,
-            userName,
-            timestamp: new Date().toISOString(),
-            notes: historyNote
-          })
-        });
-
-        // 6. Create Audit Log
-        const auditRef = doc(collection(db, 'auditLogs'));
-        transaction.set(auditRef, {
-          id: auditRef.id,
-          type: eventType,
-          prId: prId,
-          projectId: pr.projectId,
-          projectName: projectName,
-          userId,
-          userName,
-          timestamp: new Date().toISOString()
-        });
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `Warehouse Fulfillment Failed`);
-      throw err;
-    }
-  },
-};
-
-export const MaterialRequisitionService = {
-  subscribe: (callback: (reqs: MaterialRequisition[]) => void) => {
-    return onSnapshot(collection(db, 'materialRequisitions'), (snapshot) => {
-      callback(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as MaterialRequisition)));
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'materialRequisitions'));
-  },
-  add: async (rq: Omit<MaterialRequisition, 'id'>) => {
-    try {
-      await addDoc(collection(db, 'materialRequisitions'), cleanObject({
-        ...rq,
-        createdAt: new Date().toISOString()
-      }));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'materialRequisitions');
-      throw err;
-    }
-  },
-  updateStatus: async (id: string, status: 'APPROVED' | 'REJECTED', approverId: string) => {
-    try {
-      await updateDoc(doc(db, 'materialRequisitions', id), {
-        status,
-        approvedBy: approverId,
-        updatedAt: new Date().toISOString()
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `materialRequisitions/${id}`);
-      throw err;
-    }
-  },
-  issueRequisition: async (requisition: MaterialRequisition, userId: string, userName: string) => {
-    try {
-      // 1. Loop through items and issue stock
-      for (const item of requisition.items) {
-        await InventoryService.issueStock({
-          productId: item.productId,
-          fromProjectId: MAIN_WAREHOUSE_PROJECT_ID,
-          toProjectId: requisition.projectId,
-          issueQuantity: item.quantityRequested,
-          userId: userId,
-          userName: userName,
-          remarks: `Issued against Requisition: ${requisition.rqNumber}`,
-          department: 'WAREHOUSE'
-        });
-      }
-
-      // 2. Mark requisition as issued
-      await updateDoc(doc(db, 'materialRequisitions', requisition.id), {
-        status: 'ISSUED',
-        updatedAt: new Date().toISOString()
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `materialRequisitions/${requisition.id}/issue`);
-      throw err;
-    }
-  }
-};
 
 export const ProjectService = {
   subscribe: (callback: (projects: Project[]) => void) => {
@@ -2215,7 +1582,6 @@ export const GRNService = {
     dcNumber: string;
     projectId: string;
     poId?: string;
-    prId?: string;
     vendorId?: string;
     siteLocation?: string;
     receivedBy: string;
@@ -2290,7 +1656,6 @@ export const GRNService = {
       const newGrn: Omit<GRN, 'id'> = {
         grnNumber: siteGrnData.grnNumber,
         poId: siteGrnData.poId || dcData?.poId || 'MANUAL',
-        prId: siteGrnData.prId || dcData?.prId,
         dcId: siteGrnData.dcId,
         dcNumber: siteGrnData.dcNumber,
         projectId: siteGrnData.projectId,
@@ -2388,38 +1753,6 @@ export const GRNService = {
           grnNumber: siteGrnData.grnNumber,
           updatedAt: new Date().toISOString()
         }));
-      }
-
-      // 7. Update PR if linked
-      const prId = siteGrnData.prId || dcData?.prId;
-      if (prId) {
-        try {
-          const prRef = doc(db, 'purchaseRequisitions', prId);
-          const prSnap = await getDoc(prRef);
-          if (prSnap.exists()) {
-            const pr = prSnap.data() as PurchaseRequisition;
-            const updatedItems = (pr.items || []).map(prItem => {
-              const matchedItem = processedItems.find(i => i.productId === prItem.productId);
-              if (matchedItem) {
-                return {
-                  ...prItem,
-                  receivedQuantity: (prItem.receivedQuantity || 0) + matchedItem.receivedQuantity
-                };
-              }
-              return prItem;
-            });
-
-            const allFulfilled = updatedItems.every(i => (i.receivedQuantity || 0) >= (i.quantityRequested || i.quantity || 0));
-
-            await updateDoc(prRef, cleanObject({
-              items: updatedItems,
-              status: allFulfilled ? 'FULFILLED' : 'PARTIALLY_DELIVERED',
-              updatedAt: new Date().toISOString()
-            }));
-          }
-        } catch (prErr) {
-          console.warn('PR update warning:', prErr);
-        }
       }
 
       return grnId;
@@ -4421,145 +3754,373 @@ export const VendorDocumentService = {
 
 export const SupplierService = {
   subscribe: (shopId: string, callback: (suppliers: Supplier[]) => void) => {
-    const q = shopId ? query(collection(db, 'suppliers'), where('shopId', '==', shopId)) : collection(db, 'suppliers');
+    if (!shopId) {
+      callback([]);
+      return () => {};
+    }
+    const q = query(collection(db, 'suppliers'), where('shopId', '==', shopId));
     return onSnapshot(q, (snapshot) => {
-      const list = snapshot.docs.map(d => ({ supplierId: d.id, ...d.data() } as Supplier));
+      const list = snapshot.docs.map(d => {
+        const data = d.data() as Supplier;
+        return { ...data, supplierId: data.supplierId || d.id };
+      });
       callback(list);
     }, (err) => handleFirestoreError(err, OperationType.LIST, 'suppliers'));
   },
   add: async (shopId: string, data: Omit<Supplier, 'supplierId' | 'shopId' | 'createdAt' | 'updatedAt'>, user?: any) => {
-    if (!shopId) throw new Error("Shop ID is required for supplier creation.");
+    assertAuthorizedMappingAccess(shopId, user);
     if (!data.supplierName || !data.supplierName.trim()) throw new Error("Supplier name is mandatory.");
     if (!data.phone || !data.phone.trim()) throw new Error("Phone number is mandatory.");
     if (data.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.email)) throw new Error("Invalid email format.");
 
     const now = new Date().toISOString();
+    const actorId = user?.uid || auth.currentUser?.uid || 'system';
+    const docRef = doc(collection(db, 'suppliers'));
     const payload = cleanObject({
       ...data,
+      supplierId: docRef.id,
       shopId,
       supplierName: data.supplierName.trim(),
       phone: data.phone.trim(),
       isActive: true,
       createdAt: now,
       updatedAt: now,
-      createdBy: user?.uid || auth.currentUser?.uid || 'system',
-      updatedBy: user?.uid || auth.currentUser?.uid || 'system'
+      createdBy: actorId,
+      updatedBy: actorId
     });
 
-    const docRef = await addDoc(collection(db, 'suppliers'), payload);
+    await setDoc(docRef, payload);
+    await AuditService.logEvent(
+      shopId,
+      'SUPPLIER_CREATED',
+      'Supplier',
+      docRef.id,
+      `Created supplier "${payload.supplierName}"`,
+      user,
+      { phone: payload.phone }
+    );
     return docRef.id;
   },
   update: async (supplierId: string, data: Partial<Supplier>, user?: any) => {
+    const ref = doc(db, 'suppliers', supplierId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) throw new Error("Supplier not found.");
+    const existing = snap.data() as Supplier;
+    assertAuthorizedMappingAccess(existing.shopId, user);
+
+    if (data.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.email)) {
+      throw new Error("Invalid email format.");
+    }
+
+    const { shopId: _ignoredShopId, supplierId: _ignoredSupId, ...safeData } = data as any;
     const now = new Date().toISOString();
     const payload = cleanObject({
-      ...data,
+      ...safeData,
+      ...(safeData.supplierName !== undefined ? { supplierName: String(safeData.supplierName).trim() } : {}),
+      ...(safeData.phone !== undefined ? { phone: String(safeData.phone).trim() } : {}),
       updatedAt: now,
       updatedBy: user?.uid || auth.currentUser?.uid || 'system'
     });
-    await updateDoc(doc(db, 'suppliers', supplierId), payload);
+    await updateDoc(ref, payload);
+    await AuditService.logEvent(
+      existing.shopId,
+      'SUPPLIER_UPDATED',
+      'Supplier',
+      supplierId,
+      `Updated supplier "${payload.supplierName || existing.supplierName}"`,
+      user
+    );
   },
   deactivate: async (supplierId: string, user?: any) => {
+    const ref = doc(db, 'suppliers', supplierId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) throw new Error("Supplier not found.");
+    const existing = snap.data() as Supplier;
+    assertAuthorizedMappingAccess(existing.shopId, user);
+
     const now = new Date().toISOString();
-    await updateDoc(doc(db, 'suppliers', supplierId), {
+    await updateDoc(ref, {
       isActive: false,
       updatedAt: now,
       updatedBy: user?.uid || auth.currentUser?.uid || 'system'
     });
+    await AuditService.logEvent(
+      existing.shopId,
+      'SUPPLIER_DEACTIVATED',
+      'Supplier',
+      supplierId,
+      `Deactivated supplier "${existing.supplierName}"`,
+      user
+    );
   }
 };
 
 export const SupplierMappingService = {
   subscribeForShop: (shopId: string, callback: (mappings: SupplierProductMapping[]) => void) => {
-    const q = shopId ? query(collection(db, 'supplierProductMappings'), where('shopId', '==', shopId)) : collection(db, 'supplierProductMappings');
+    if (!shopId) {
+      callback([]);
+      return () => {};
+    }
+    const q = query(collection(db, 'supplierProductMappings'), where('shopId', '==', shopId));
     return onSnapshot(q, (snapshot) => {
-      const list = snapshot.docs.map(d => ({ mappingId: d.id, ...d.data() } as SupplierProductMapping));
+      const list = snapshot.docs.map(d => {
+        const data = d.data() as SupplierProductMapping;
+        return { ...data, mappingId: data.mappingId || d.id };
+      });
       callback(list);
     }, (err) => handleFirestoreError(err, OperationType.LIST, 'supplierProductMappings'));
   },
   addMapping: async (shopId: string, data: Omit<SupplierProductMapping, 'mappingId' | 'shopId' | 'createdAt' | 'updatedAt'>, user?: any) => {
-    if (!shopId) throw new Error("Shop ID is required.");
-    if (!data.supplierId || !data.productId) throw new Error("Supplier and Product are required.");
-    if (Number(data.packSize) <= 0) throw new Error("Pack size must be greater than zero.");
-    if (Number(data.minimumOrderQuantity) < 0) throw new Error("MOQ cannot be negative.");
-    if (Number(data.leadTimeDays) < 0) throw new Error("Lead time cannot be negative.");
+    assertAuthorizedMappingAccess(shopId, user);
+    const normalized = validateAndNormalizeMappingInput(data);
 
     const now = new Date().toISOString();
+    const actorId = user?.uid || auth.currentUser?.uid || 'system';
+    const actorName = user?.name || user?.email || 'Manager/Owner';
 
-    await runTransaction(db, async (transaction) => {
-      const q = query(
+    const result = await runTransaction(db, async (transaction) => {
+      const supplierSnap = await transaction.get(doc(db, 'suppliers', normalized.supplierId));
+      if (!supplierSnap.exists()) {
+        throw new Error("Supplier not found.");
+      }
+      const supplierData = supplierSnap.data() as Supplier;
+      if (supplierData.shopId !== shopId) {
+        throw new Error("Cross-shop access denied: supplier belongs to another shop.");
+      }
+      if (!isSupplierActive(supplierData)) {
+        throw new Error("Cannot map products to an inactive supplier.");
+      }
+
+      const productSnap = await transaction.get(doc(db, 'products', normalized.productId));
+      if (!productSnap.exists()) {
+        throw new Error("Product not found in catalog.");
+      }
+      const productData = { id: productSnap.id, ...productSnap.data() } as Product & { shopId?: string };
+      if (productData.shopId && productData.shopId !== shopId) {
+        throw new Error("Cross-shop access denied: product belongs to another shop.");
+      }
+      if (!isActiveCatalogProduct(productData)) {
+        throw new Error("Cannot map an inactive or deleted product.");
+      }
+
+      const dupQ = query(
         collection(db, 'supplierProductMappings'),
         where('shopId', '==', shopId),
-        where('supplierId', '==', data.supplierId),
-        where('productId', '==', data.productId)
+        where('supplierId', '==', normalized.supplierId),
+        where('productId', '==', normalized.productId)
       );
-      const existingSnap = await getDocs(q);
-      const activeExisting = existingSnap.docs.some(d => (d.data() as SupplierProductMapping).isActive);
-      if (activeExisting) {
+      const existingSnap = await getDocs(dupQ);
+      const existingDocs = existingSnap.docs.map(d => ({ ...(d.data() as SupplierProductMapping), mappingId: d.id }));
+      if (normalized.isActive && hasDuplicateActiveMapping(existingDocs, shopId, normalized.supplierId, normalized.productId)) {
         throw new Error("An active mapping for this supplier and product already exists.");
       }
 
-      if (data.isPreferred) {
+      let otherPreferredIds: string[] = [];
+      if (normalized.isPreferred) {
         const prefQ = query(
           collection(db, 'supplierProductMappings'),
           where('shopId', '==', shopId),
-          where('productId', '==', data.productId),
+          where('productId', '==', normalized.productId),
           where('isPreferred', '==', true)
         );
         const prefSnap = await getDocs(prefQ);
-        prefSnap.forEach(docSnap => {
-          transaction.update(doc(db, 'supplierProductMappings', docSnap.id), { isPreferred: false, updatedAt: now });
-        });
+        otherPreferredIds = prefSnap.docs.map(d => d.id);
       }
+
+      otherPreferredIds.forEach(docId => {
+        transaction.update(doc(db, 'supplierProductMappings', docId), {
+          isPreferred: false,
+          updatedAt: now,
+          updatedBy: actorId,
+          updatedByName: actorName
+        });
+      });
 
       const mappingRef = doc(collection(db, 'supplierProductMappings'));
       transaction.set(mappingRef, cleanObject({
-        ...data,
+        ...normalized,
         mappingId: mappingRef.id,
         shopId,
         createdAt: now,
         updatedAt: now,
-        createdBy: user?.uid || auth.currentUser?.uid || 'system',
-        updatedBy: user?.uid || auth.currentUser?.uid || 'system'
+        createdBy: actorId,
+        createdByName: actorName,
+        updatedBy: actorId,
+        updatedByName: actorName
       }));
+
+      return {
+        mappingId: mappingRef.id,
+        supplierName: supplierData.supplierName,
+        productName: productData.name
+      };
     });
+
+    await AuditService.logEvent(
+      shopId,
+      'SUPPLIER_MAPPING_CREATED',
+      'SupplierProductMapping',
+      result.mappingId,
+      `Mapped "${result.productName}" to supplier "${result.supplierName}"${normalized.isPreferred ? ' (Preferred)' : ''}`,
+      user,
+      {
+        supplierId: normalized.supplierId,
+        productId: normalized.productId,
+        packSize: normalized.packSize,
+        purchasePrice: normalized.purchasePrice,
+        minimumOrderQuantity: normalized.minimumOrderQuantity,
+        leadTimeDays: normalized.leadTimeDays,
+        isPreferred: normalized.isPreferred
+      }
+    );
+
+    return result.mappingId;
   },
   updateMapping: async (mappingId: string, productId: string, shopId: string, data: Partial<SupplierProductMapping>, user?: any) => {
-    if (data.packSize !== undefined && Number(data.packSize) <= 0) throw new Error("Pack size must be greater than zero.");
-    if (data.minimumOrderQuantity !== undefined && Number(data.minimumOrderQuantity) < 0) throw new Error("MOQ cannot be negative.");
-    if (data.leadTimeDays !== undefined && Number(data.leadTimeDays) < 0) throw new Error("Lead time cannot be negative.");
+    assertAuthorizedMappingAccess(shopId, user);
 
     const now = new Date().toISOString();
-    await runTransaction(db, async (transaction) => {
-      if (data.isPreferred) {
+    const actorId = user?.uid || auth.currentUser?.uid || 'system';
+    const actorName = user?.name || user?.email || 'Manager/Owner';
+
+    const outcome = await runTransaction(db, async (transaction) => {
+      const mappingRef = doc(db, 'supplierProductMappings', mappingId);
+      const mappingSnap = await transaction.get(mappingRef);
+      if (!mappingSnap.exists()) {
+        throw new Error("Supplier mapping not found.");
+      }
+      const existing = { ...(mappingSnap.data() as SupplierProductMapping), mappingId: mappingSnap.id };
+      if (existing.shopId !== shopId) {
+        throw new Error("Cross-shop access denied for supplier mapping.");
+      }
+
+      const nextIsActive = data.isActive !== undefined ? data.isActive : isMappingActive(existing);
+      if (data.isPreferred === true && nextIsActive === false) {
+        throw new Error("Cannot mark an inactive supplier mapping as preferred.");
+      }
+
+      const normalized = validateAndNormalizeMappingInput({
+        supplierId: existing.supplierId,
+        productId: existing.productId || productId,
+        supplierProductCode: data.supplierProductCode !== undefined ? data.supplierProductCode : existing.supplierProductCode,
+        purchasePrice: data.purchasePrice !== undefined ? data.purchasePrice : existing.purchasePrice,
+        packSize: data.packSize !== undefined ? data.packSize : existing.packSize,
+        minimumOrderQuantity: data.minimumOrderQuantity !== undefined ? data.minimumOrderQuantity : existing.minimumOrderQuantity,
+        leadTimeDays: data.leadTimeDays !== undefined ? data.leadTimeDays : existing.leadTimeDays,
+        isActive: nextIsActive,
+        isPreferred: data.isPreferred !== undefined ? data.isPreferred : (nextIsActive ? existing.isPreferred : false)
+      });
+
+      const supplierSnap = await transaction.get(doc(db, 'suppliers', normalized.supplierId));
+      if (!supplierSnap.exists() || (supplierSnap.data() as Supplier).shopId !== shopId) {
+        throw new Error("Cross-shop access denied or supplier not found.");
+      }
+      if (normalized.isActive && !isSupplierActive(supplierSnap.data() as Supplier)) {
+        throw new Error("Cannot activate mapping for an inactive supplier.");
+      }
+
+      if (normalized.isActive) {
+        const dupQ = query(
+          collection(db, 'supplierProductMappings'),
+          where('shopId', '==', shopId),
+          where('supplierId', '==', normalized.supplierId),
+          where('productId', '==', normalized.productId)
+        );
+        const dupSnap = await getDocs(dupQ);
+        const dupDocs = dupSnap.docs.map(d => ({ ...(d.data() as SupplierProductMapping), mappingId: d.id }));
+        if (hasDuplicateActiveMapping(dupDocs, shopId, normalized.supplierId, normalized.productId, mappingId)) {
+          throw new Error("An active mapping for this supplier and product already exists.");
+        }
+      }
+
+      let otherPreferredIds: string[] = [];
+      if (normalized.isPreferred) {
         const prefQ = query(
           collection(db, 'supplierProductMappings'),
           where('shopId', '==', shopId),
-          where('productId', '==', productId),
+          where('productId', '==', normalized.productId),
           where('isPreferred', '==', true)
         );
         const prefSnap = await getDocs(prefQ);
-        prefSnap.forEach(docSnap => {
-          if (docSnap.id !== mappingId) {
-            transaction.update(doc(db, 'supplierProductMappings', docSnap.id), { isPreferred: false, updatedAt: now });
-          }
-        });
+        otherPreferredIds = prefSnap.docs.filter(d => d.id !== mappingId).map(d => d.id);
       }
 
-      transaction.update(doc(db, 'supplierProductMappings', mappingId), cleanObject({
-        ...data,
+      otherPreferredIds.forEach(docId => {
+        transaction.update(doc(db, 'supplierProductMappings', docId), {
+          isPreferred: false,
+          updatedAt: now,
+          updatedBy: actorId,
+          updatedByName: actorName
+        });
+      });
+
+      transaction.update(mappingRef, cleanObject({
+        ...normalized,
         updatedAt: now,
-        updatedBy: user?.uid || auth.currentUser?.uid || 'system'
+        updatedBy: actorId,
+        updatedByName: actorName
       }));
+
+      return {
+        existing,
+        normalized,
+        supplierName: (supplierSnap.data() as Supplier).supplierName
+      };
     });
+
+    const preferredChanged = outcome.normalized.isPreferred !== Boolean(outcome.existing.isPreferred);
+    await AuditService.logEvent(
+      shopId,
+      preferredChanged ? 'PREFERRED_SUPPLIER_UPDATED' : 'SUPPLIER_MAPPING_UPDATED',
+      'SupplierProductMapping',
+      mappingId,
+      `Updated mapping for product ${outcome.normalized.productId} with supplier "${outcome.supplierName}"${outcome.normalized.isPreferred ? ' (Preferred)' : ''}`,
+      user,
+      {
+        supplierId: outcome.normalized.supplierId,
+        productId: outcome.normalized.productId,
+        isPreferred: outcome.normalized.isPreferred,
+        isActive: outcome.normalized.isActive,
+        purchasePrice: outcome.normalized.purchasePrice,
+        packSize: outcome.normalized.packSize,
+        minimumOrderQuantity: outcome.normalized.minimumOrderQuantity,
+        leadTimeDays: outcome.normalized.leadTimeDays
+      }
+    );
   },
-  deactivateMapping: async (mappingId: string, user?: any) => {
+  deactivateMapping: async (mappingId: string, user?: any, shopId?: string) => {
+    const ref = doc(db, 'supplierProductMappings', mappingId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      throw new Error("Supplier mapping not found.");
+    }
+    const existing = snap.data() as SupplierProductMapping;
+    if (shopId && existing.shopId !== shopId) {
+      throw new Error("Cross-shop access denied for supplier mapping.");
+    }
+    assertAuthorizedMappingAccess(existing.shopId, user);
+
     const now = new Date().toISOString();
-    await updateDoc(doc(db, 'supplierProductMappings', mappingId), {
+    const actorId = user?.uid || auth.currentUser?.uid || 'system';
+    const actorName = user?.name || user?.email || 'Manager/Owner';
+
+    await updateDoc(ref, {
       isActive: false,
       isPreferred: false,
       updatedAt: now,
-      updatedBy: user?.uid || auth.currentUser?.uid || 'system'
+      updatedBy: actorId,
+      updatedByName: actorName
     });
+
+    await AuditService.logEvent(
+      existing.shopId,
+      'SUPPLIER_MAPPING_DEACTIVATED',
+      'SupplierProductMapping',
+      mappingId,
+      `Deactivated supplier mapping for product ${existing.productId} and supplier ${existing.supplierId}`,
+      user,
+      { supplierId: existing.supplierId, productId: existing.productId }
+    );
   }
 };
 
@@ -4582,14 +4143,22 @@ export const ReorderEngineService = {
 
 export const SalesImportService = {
   subscribeImports: (shopId: string, callback: (imports: SalesImport[]) => void) => {
-    const q = shopId ? query(collection(db, 'salesImports'), where('shopId', '==', shopId)) : collection(db, 'salesImports');
+    if (!shopId) {
+      callback([]);
+      return () => {};
+    }
+    const q = query(collection(db, 'salesImports'), where('shopId', '==', shopId));
     return onSnapshot(q, (snapshot) => {
       const list = snapshot.docs.map(d => ({ importId: d.id, ...d.data() } as SalesImport));
       callback(list);
     }, (err) => handleFirestoreError(err, OperationType.LIST, 'salesImports'));
   },
   subscribeSalesRecords: (shopId: string, callback: (records: SalesRecord[]) => void) => {
-    const q = shopId ? query(collection(db, 'salesRecords'), where('shopId', '==', shopId)) : collection(db, 'salesRecords');
+    if (!shopId) {
+      callback([]);
+      return () => {};
+    }
+    const q = query(collection(db, 'salesRecords'), where('shopId', '==', shopId));
     return onSnapshot(q, (snapshot) => {
       const list = snapshot.docs.map(d => ({ salesRecordId: d.id, ...d.data() } as SalesRecord));
       callback(list);
@@ -4696,14 +4265,21 @@ export const SalesImportService = {
 
 export const ReorderApprovalService = {
   subscribe: (shopId: string, callback: (records: ReorderApprovalRecord[]) => void) => {
-    const q = shopId ? query(collection(db, 'reorderApprovals'), where('shopId', '==', shopId)) : collection(db, 'reorderApprovals');
+    if (!shopId) {
+      callback([]);
+      return () => {};
+    }
+    const q = query(collection(db, 'reorderApprovals'), where('shopId', '==', shopId));
     return onSnapshot(q, (snapshot) => {
-      const list = snapshot.docs.map(d => ({ approvalId: d.id, ...d.data() } as ReorderApprovalRecord));
+      const list = snapshot.docs.map(d => ({ ...d.data(), approvalId: (d.data() as any).approvalId || d.id } as ReorderApprovalRecord));
       callback(list);
     }, (err) => handleFirestoreError(err, OperationType.LIST, 'reorderApprovals'));
   },
   createRecord: async (shopId: string, data: Omit<ReorderApprovalRecord, 'approvalId' | 'shopId' | 'createdAt'>, user?: any) => {
-    if (!shopId) throw new Error("Shop ID is required.");
+    assertAuthorizedMappingAccess(shopId, user);
+    if (!data.productId || !data.supplierId) {
+      throw new Error("A product and an active preferred supplier are required.");
+    }
     const now = new Date().toISOString();
     const docRef = await addDoc(collection(db, 'reorderApprovals'), cleanObject({
       ...data,
@@ -4715,8 +4291,14 @@ export const ReorderApprovalService = {
     return docRef.id;
   },
   approve: async (approvalId: string, user?: any) => {
+    const ref = doc(db, 'reorderApprovals', approvalId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) throw new Error("Approval record not found.");
+    const existing = snap.data() as ReorderApprovalRecord;
+    assertAuthorizedMappingAccess(existing.shopId, user);
+
     const now = new Date().toISOString();
-    await updateDoc(doc(db, 'reorderApprovals', approvalId), {
+    await updateDoc(ref, {
       status: 'APPROVED',
       approvedBy: user?.uid || auth.currentUser?.uid || 'system',
       approvedByName: user?.name || user?.email || 'Manager/Owner',
@@ -4725,8 +4307,14 @@ export const ReorderApprovalService = {
   },
   reject: async (approvalId: string, reason: string, user?: any) => {
     if (!reason || !reason.trim()) throw new Error("Rejection reason is mandatory.");
+    const ref = doc(db, 'reorderApprovals', approvalId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) throw new Error("Approval record not found.");
+    const existing = snap.data() as ReorderApprovalRecord;
+    assertAuthorizedMappingAccess(existing.shopId, user);
+
     const now = new Date().toISOString();
-    await updateDoc(doc(db, 'reorderApprovals', approvalId), {
+    await updateDoc(ref, {
       status: 'REJECTED',
       rejectedReason: reason.trim(),
       approvedBy: user?.uid || auth.currentUser?.uid || 'system',
@@ -4734,30 +4322,64 @@ export const ReorderApprovalService = {
       approvedAt: now
     });
   },
-  approveAndCreatePOs: async (shopId: string, approvalIds: string[], allApprovals: ReorderApprovalRecord[], user?: any) => {
-    if (!shopId) throw new Error("Shop ID is required.");
+  approveAndCreatePOsDetailed: async (
+    shopId: string,
+    approvalIds: string[],
+    allApprovals: ReorderApprovalRecord[],
+    user?: any
+  ): Promise<{
+    poIds: string[];
+    createdPOs: Array<{
+      id: string;
+      poNumber: string;
+      supplierId: string;
+      supplierName: string;
+      items: Array<{ name: string; qty: number }>;
+    }>;
+    excluded: Array<{
+      approvalId: string;
+      productId: string;
+      productName: string;
+      reason: string;
+    }>;
+  }> => {
+    assertAuthorizedMappingAccess(shopId, user);
     if (!approvalIds || approvalIds.length === 0) throw new Error("No approvals selected.");
 
-    const now = new Date().toISOString();
-    const targetApprovals = allApprovals.filter(a => approvalIds.includes(a.approvalId) && a.status === 'PENDING_APPROVAL');
+    const [liveProducts, supSnap, mapSnap] = await Promise.all([
+      fetchCollectionWithShopFallback<Product>('products', shopId).catch(() => [] as Product[]),
+      getDocs(query(collection(db, 'suppliers'), where('shopId', '==', shopId))),
+      getDocs(query(collection(db, 'supplierProductMappings'), where('shopId', '==', shopId)))
+    ]);
 
-    if (targetApprovals.length === 0) {
-      throw new Error("No pending approvals found for the selected IDs.");
-    }
+    const liveSuppliers = supSnap.docs.map(d => ({ ...(d.data() as Supplier), supplierId: (d.data() as Supplier).supplierId || d.id }));
+    const liveMappings = mapSnap.docs.map(d => ({ ...(d.data() as SupplierProductMapping), mappingId: (d.data() as SupplierProductMapping).mappingId || d.id }));
 
-    const supplierGroups: Record<string, ReorderApprovalRecord[]> = {};
-    targetApprovals.forEach(app => {
-      if (!app.supplierId) return;
-      if (!supplierGroups[app.supplierId]) {
-        supplierGroups[app.supplierId] = [];
-      }
-      supplierGroups[app.supplierId].push(app);
+    const { groupedBySupplier, excluded } = partitionApprovalsForSupplierPOs(approvalIds, allApprovals, {
+      shopId,
+      suppliers: liveSuppliers.length > 0 ? liveSuppliers : undefined,
+      mappings: liveMappings.length > 0 ? liveMappings : undefined,
+      products: liveProducts.length > 0 ? liveProducts : undefined
     });
 
+    const groupEntries = Object.values(groupedBySupplier);
+    if (groupEntries.length === 0) {
+      const reason = excluded[0]?.reason || "No eligible approved/pending recommendations with an active preferred supplier.";
+      throw new Error(reason);
+    }
+
+    const now = new Date().toISOString();
     const createdPOIds: string[] = [];
+    const createdPOs: Array<{
+      id: string;
+      poNumber: string;
+      supplierId: string;
+      supplierName: string;
+      items: Array<{ name: string; qty: number }>;
+    }> = [];
 
     await runTransaction(db, async (transaction) => {
-      // Read product catalog docs upfront inside transaction read phase
+      const targetApprovals = groupEntries.flatMap(g => g.approvals);
       const uniqueProductIds = Array.from(new Set(targetApprovals.map(a => a.productId).filter(Boolean)));
       const productSnaps = await Promise.all(
         uniqueProductIds.map(pid => transaction.get(doc(db, 'products', pid)))
@@ -4769,9 +4391,9 @@ export const ReorderApprovalService = {
         }
       });
 
-      for (const [supplierId, apps] of Object.entries(supplierGroups)) {
+      for (const group of groupEntries) {
         const poNumber = `PO-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
-        const lineItems = apps.map(app => {
+        const lineItems = group.approvals.map(app => {
           const identity = resolveProductIdentity(app.productId, productsMap, {
             productName: app.productName,
             unitPrice: app.purchasePrice
@@ -4794,33 +4416,69 @@ export const ReorderApprovalService = {
         transaction.set(poRef, cleanObject({
           id: poRef.id,
           poNumber,
+          poDate: now,
           shopId,
           projectId: MAIN_WAREHOUSE_PROJECT_ID,
-          vendorId: supplierId,
+          vendorId: group.supplierId,
+          vendorName: group.supplierName,
           status: 'DRAFT',
           items: lineItems,
+          subtotal: totalAmount,
           taxPercent: 0,
+          gstAmount: 0,
           discountAmount: 0,
           totalAmount,
+          grandTotal: totalAmount,
+          paymentMode: 'Credit',
+          paymentStatus: 'Pending',
+          amountPaid: 0,
+          outstandingAmount: totalAmount,
           createdAt: now
         }));
 
         createdPOIds.push(poRef.id);
+        createdPOs.push({
+          id: poRef.id,
+          poNumber,
+          supplierId: group.supplierId,
+          supplierName: group.supplierName,
+          items: lineItems.map(li => ({ name: li.productName, qty: li.quantityOrdered }))
+        });
 
-        apps.forEach(app => {
+        group.approvals.forEach(app => {
           transaction.update(doc(db, 'reorderApprovals', app.approvalId), {
             status: 'ORDER_CREATED',
             poId: poRef.id,
             poNumber,
-            approvedBy: user?.uid || auth.currentUser?.uid || 'system',
-            approvedByName: user?.name || user?.email || 'Manager/Owner',
-            approvedAt: now
+            supplierId: group.supplierId,
+            supplierName: group.supplierName,
+            approvedBy: app.approvedBy || user?.uid || auth.currentUser?.uid || 'system',
+            approvedByName: app.approvedByName || user?.name || user?.email || 'Manager/Owner',
+            approvedAt: app.approvedAt || now
           });
         });
       }
     });
 
-    return createdPOIds;
+    await Promise.all(
+      createdPOs.map(po =>
+        AuditService.logEvent(
+          shopId,
+          'PURCHASE_ORDER_CREATED',
+          'PurchaseOrder',
+          po.id,
+          `Created draft supplier PO ${po.poNumber} for "${po.supplierName}" with ${po.items.length} item(s)`,
+          user,
+          { supplierId: po.supplierId, itemCount: po.items.length }
+        )
+      )
+    );
+
+    return { poIds: createdPOIds, createdPOs, excluded };
+  },
+  approveAndCreatePOs: async (shopId: string, approvalIds: string[], allApprovals: ReorderApprovalRecord[], user?: any) => {
+    const result = await ReorderApprovalService.approveAndCreatePOsDetailed(shopId, approvalIds, allApprovals, user);
+    return result.poIds;
   }
 };
 
@@ -5166,18 +4824,26 @@ export const NotificationService = {
 
 export const SalesBillingService = {
   subscribeInvoices: (shopId: string, callback: (invoices: SalesInvoice[]) => void) => {
-    const q = shopId ? query(collection(db, 'salesInvoices'), where('shopId', '==', shopId)) : collection(db, 'salesInvoices');
+    if (!shopId) {
+      callback([]);
+      return () => {};
+    }
+    const q = query(collection(db, 'salesInvoices'), where('shopId', '==', shopId));
     return onSnapshot(q, (snapshot) => {
       const list = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as SalesInvoice));
-      callback(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
+      callback(list.sort((a, b) => (new Date(b.createdAt || b.invoiceDate || 0).getTime() || 0) - (new Date(a.createdAt || a.invoiceDate || 0).getTime() || 0)));
     }, (err) => handleFirestoreError(err, OperationType.LIST, 'salesInvoices'));
   },
 
   subscribeReturns: (shopId: string, callback: (returns: SalesReturn[]) => void) => {
-    const q = shopId ? query(collection(db, 'salesReturns'), where('shopId', '==', shopId)) : collection(db, 'salesReturns');
+    if (!shopId) {
+      callback([]);
+      return () => {};
+    }
+    const q = query(collection(db, 'salesReturns'), where('shopId', '==', shopId));
     return onSnapshot(q, (snapshot) => {
       const list = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as SalesReturn));
-      callback(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
+      callback(list.sort((a, b) => (new Date(b.createdAt || b.returnDate || 0).getTime() || 0) - (new Date(a.createdAt || a.returnDate || 0).getTime() || 0)));
     }, (err) => handleFirestoreError(err, OperationType.LIST, 'salesReturns'));
   },
 

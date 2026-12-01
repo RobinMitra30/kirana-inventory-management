@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
-import { POService, ProjectService, VendorService, ProductService, MaterialPriceHistoryService, GoodsReceiptService } from '@/services/store';
+import { POService, ProjectService, VendorService, SupplierService, ProductService, MaterialPriceHistoryService, GoodsReceiptService } from '@/services/store';
 import { backupService } from '@/services/backupService';
-import { PurchaseOrder, Project, Vendor, Product, POLineItem, UserRole, DatabaseBackupPayload, POInvoiceAttachment, GoodsReceipt, MAIN_WAREHOUSE_PROJECT_ID } from '@/types';
+import { PurchaseOrder, Project, Vendor, Supplier, Product, POLineItem, UserRole, DatabaseBackupPayload, POInvoiceAttachment, GoodsReceipt, MAIN_WAREHOUSE_PROJECT_ID } from '@/types';
 import { calculatePOPaymentDetails } from '@/utils/paymentUtils';
 import { resolveProductIdentity, filterTenantScoped } from '@/utils/inventory';
+import { mergeVendorsAndSuppliers, resolveVendorOrSupplier } from '@/utils/displayHelpers';
 import { useAuth } from '@/lib/auth-context';
 import { db } from '@/lib/firebase';
 import { addDoc, collection, serverTimestamp } from 'firebase/firestore';
@@ -154,6 +155,7 @@ export default function OrdersPage() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectsLoaded, setProjectsLoaded] = useState(true);
   const [vendors, setVendors] = useState<Vendor[]>([]);
+  const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [currentPage, setCurrentPage] = useState(1);
   const [itemsPerPage, setItemsPerPage] = useState<number>(25);
@@ -202,16 +204,18 @@ export default function OrdersPage() {
     }
   }, [searchTerm, filterStatus, filterVendor, filterPaymentMode, filterPaymentStatus, sortOption]);
 
+  const allVendors = useMemo(() => mergeVendorsAndSuppliers(vendors, suppliers), [vendors, suppliers]);
+
   const filteredVendorOptions = useMemo(() => {
-    if (!vendorSearchQuery.trim()) return vendors;
+    if (!vendorSearchQuery.trim()) return allVendors;
     const q = vendorSearchQuery.toLowerCase();
-    return vendors.filter(v => 
+    return allVendors.filter(v => 
       v.name?.toLowerCase().includes(q) || 
       v.contactPerson?.toLowerCase().includes(q) || 
       v.phone?.toLowerCase().includes(q) ||
       v.code?.toLowerCase().includes(q)
     );
-  }, [vendors, vendorSearchQuery]);
+  }, [allVendors, vendorSearchQuery]);
 
   const formatDisplayDateTime = (isoString?: string) => {
     return formatDateIndian(isoString, true);
@@ -314,9 +318,12 @@ export default function OrdersPage() {
       setProjectsLoaded(true);
     });
     const unsubVendor = VendorService.subscribe(setVendors);
+    const unsubSupplier = currentShopId
+      ? SupplierService.subscribe(currentShopId, setSuppliers)
+      : () => {};
     const unsubProduct = ProductService.subscribe(setProducts);
     const unsubReceipts = GoodsReceiptService.subscribe(currentShopId, setGoodsReceipts);
-    return () => { unsubPo(); unsubProject(); unsubVendor(); unsubProduct(); unsubReceipts(); };
+    return () => { unsubPo(); unsubProject(); unsubVendor(); unsubSupplier(); unsubProduct(); unsubReceipts(); };
   }, [currentShopId]);
 
   const handleReceiveGoodsSubmit = async () => {
@@ -411,7 +418,7 @@ export default function OrdersPage() {
   if (searchTerm.trim()) {
     const q = searchTerm.toLowerCase();
     filteredPos = filteredPos.filter(po => {
-      const vName = vendors.find(v => v.id === po.vendorId)?.name?.toLowerCase() || '';
+      const vName = resolveVendorOrSupplier(po.vendorId, allVendors, suppliers, po.vendorName)?.name?.toLowerCase() || '';
       const poNum = (po.poNumber || po.id).toLowerCase();
       const productNames = po.items.map(i => {
         return resolveProductIdentity(i.productId, products, i).productName.toLowerCase();
@@ -476,7 +483,7 @@ export default function OrdersPage() {
   const displayPos = filteredPos.map(po => ({
     ...po,
     project: projects.find(p => p.id === po.projectId),
-    vendor: vendors.find(v => v.id === po.vendorId)
+    vendor: resolveVendorOrSupplier(po.vendorId, allVendors, suppliers, po.vendorName)
   }));
 
   const paginatedEnrichedPos = displayPos.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
@@ -899,7 +906,7 @@ export default function OrdersPage() {
 
   // Professional PDF Export using jsPDF & autoTable
   const exportPoPDF = async (po: PurchaseOrder) => {
-    generatePoPDF({ pos: [po], projects, vendors, products, layout: '1' });
+    generatePoPDF({ pos: [po], projects, vendors: allVendors, products, layout: '1' });
     toast.success('Professional PDF generated successfully');
   };
 
@@ -959,11 +966,11 @@ export default function OrdersPage() {
                 <div className="space-y-2">
                   <Label className="text-xs font-bold uppercase text-slate-500">Supplier</Label>
                   <VendorSelector 
-                    vendors={vendors}
+                    vendors={allVendors}
                     selectedVendorId={vendorId}
                     onSelect={(vid) => {
                       setVendorId(vid);
-                      const vendor = vendors.find(v => v.id === vid);
+                      const vendor = allVendors.find(v => v.id === vid);
                       if (vendor && vendor.defaultPaymentMode) {
                         setPaymentMode(vendor.defaultPaymentMode);
                       }
@@ -1628,7 +1635,7 @@ export default function OrdersPage() {
                   <div className="flex items-center gap-2 truncate max-w-[180px]">
                     <Store className={cn("w-3.5 h-3.5 shrink-0", filterVendor !== 'ALL' ? "text-orange-600" : "text-slate-400")} />
                     <span className="truncate">
-                      {filterVendor === 'ALL' ? 'All Suppliers' : (vendors.find(v => v.id === filterVendor)?.name || 'Selected Supplier')}
+                      {filterVendor === 'ALL' ? 'All Suppliers' : (allVendors.find(v => v.id === filterVendor)?.name || 'Selected Supplier')}
                     </span>
                   </div>
                   <ChevronDown className="w-3.5 h-3.5 shrink-0 text-slate-400 ml-1" />
@@ -1876,7 +1883,7 @@ export default function OrdersPage() {
                       </button>
                     )}
                   </TableCell>
-                  <TableCell className="text-slate-700 font-semibold">{po.vendor?.name || 'Loading...'}</TableCell>
+                  <TableCell className="text-slate-700 font-semibold">{po.vendor?.name || po.vendorName || 'Unknown Supplier'}</TableCell>
                   <TableCell className="text-slate-600 font-semibold">{po.items.length} {po.items.length === 1 ? 'product' : 'products'}</TableCell>
                   <TableCell className="text-right font-mono text-slate-500 text-xs">₹{(po.subtotal ?? po.items.reduce((acc,curr)=>acc+((Number(curr.quantityOrdered)||0)*(Number(curr.unitPrice)||0)),0)).toLocaleString()}</TableCell>
                   <TableCell className="text-right font-mono text-slate-900 font-bold">₹{(po.totalAmount || 0).toLocaleString()}</TableCell>
@@ -2047,7 +2054,7 @@ export default function OrdersPage() {
                   <div className="grid grid-cols-2 gap-2">
                      <div className="flex flex-col">
                         <span className="text-[10px] uppercase text-slate-400 font-bold tracking-widest mb-0.5">Supplier</span>
-                        <span className="text-xs font-bold text-slate-900 bg-slate-50 px-1.5 py-0.5 rounded border border-slate-100 w-fit truncate max-w-[150px]">{po.vendor?.name || 'Loading...'}</span>
+                        <span className="text-xs font-bold text-slate-900 bg-slate-50 px-1.5 py-0.5 rounded border border-slate-100 w-fit truncate max-w-[150px]">{po.vendor?.name || po.vendorName || 'Unknown Supplier'}</span>
                      </div>
                      <div className="flex flex-col text-right">
                         <span className="text-[10px] uppercase text-slate-400 font-bold tracking-widest mb-0.5">Total Amount</span>
@@ -2179,9 +2186,9 @@ export default function OrdersPage() {
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-sm bg-slate-50/50 p-4 rounded-xl border border-slate-100">
                 <div className="space-y-1 bg-white p-3.5 rounded-lg border border-slate-100 shadow-xs">
                   <p className="text-[10px] uppercase font-bold tracking-wide text-slate-400">Vendor Information</p>
-                  <p className="font-bold text-slate-800">{vendors.find(v => v.id === activePo.vendorId)?.name || 'Loading Vendor...'}</p>
-                  <p className="text-slate-500 text-xs font-medium">{vendors.find(v => v.id === activePo.vendorId)?.phone}</p>
-                  <p className="text-slate-400 text-xs font-mono">{vendors.find(v => v.id === activePo.vendorId)?.gstNumber ? `GSTIN: ${vendors.find(v => v.id === activePo.vendorId)?.gstNumber}` : ''}</p>
+                  <p className="font-bold text-slate-800">{resolveVendorOrSupplier(activePo.vendorId, allVendors, suppliers, activePo.vendorName)?.name || activePo.vendorName || 'Unknown Supplier'}</p>
+                  <p className="text-slate-500 text-xs font-medium">{resolveVendorOrSupplier(activePo.vendorId, allVendors, suppliers, activePo.vendorName)?.phone}</p>
+                  <p className="text-slate-400 text-xs font-mono">{resolveVendorOrSupplier(activePo.vendorId, allVendors, suppliers, activePo.vendorName)?.gstNumber ? `GSTIN: ${resolveVendorOrSupplier(activePo.vendorId, allVendors, suppliers, activePo.vendorName)?.gstNumber}` : ''}</p>
                 </div>
                 <div className="space-y-1 bg-white p-3.5 rounded-lg border border-slate-100 shadow-xs">
                   <p className="text-[10px] uppercase font-bold tracking-wide text-slate-400">Order Particulars</p>
@@ -2916,7 +2923,7 @@ export default function OrdersPage() {
                 </div>
                 <div className="col-span-2">
                   <p className="text-[10px] uppercase font-bold text-slate-400">Vendor</p>
-                  <p className="font-bold text-slate-800">{vendors.find(v => v.id === activePo?.vendorId)?.name}</p>
+                  <p className="font-bold text-slate-800">{resolveVendorOrSupplier(activePo?.vendorId, allVendors, suppliers, activePo?.vendorName)?.name || activePo?.vendorName}</p>
                 </div>
                 <div className="col-span-2">
                   <p className="text-[10px] uppercase font-bold text-slate-400">PO Total</p>
@@ -3042,8 +3049,8 @@ export default function OrdersPage() {
                   if (exportSort === 'PO_NUMBER') return (a.poNumber || a.id).localeCompare(b.poNumber || b.id);
                   if (exportSort === 'STATUS') return a.status.localeCompare(b.status);
                   if (exportSort === 'VENDOR') {
-                    const vA = vendors.find(v => v.id === a.vendorId)?.name || '';
-                    const vB = vendors.find(v => v.id === b.vendorId)?.name || '';
+                    const vA = resolveVendorOrSupplier(a.vendorId, allVendors, suppliers, a.vendorName)?.name || '';
+                    const vB = resolveVendorOrSupplier(b.vendorId, allVendors, suppliers, b.vendorName)?.name || '';
                     return vA.localeCompare(vB);
                   }
                   return 0;
@@ -3052,7 +3059,7 @@ export default function OrdersPage() {
                 generatePoPDF({
                   pos: posToExport,
                   projects,
-                  vendors,
+                  vendors: allVendors,
                   products,
                   layout: exportLayout
                 });
@@ -3071,7 +3078,7 @@ export default function OrdersPage() {
       {activePo && (
         <RecordPaymentModal 
           po={activePo}
-          vendorName={vendors.find(v => v.id === activePo.vendorId)?.name}
+          vendorName={resolveVendorOrSupplier(activePo.vendorId, allVendors, suppliers, activePo.vendorName)?.name || activePo.vendorName}
           open={isPaymentModalOpen}
           onOpenChange={setIsPaymentModalOpen}
           onSuccess={() => {
@@ -3095,7 +3102,7 @@ export default function OrdersPage() {
         invoice={verificationModalInvoice}
         temporaryPoData={verificationDraftPo}
         projects={projects}
-        vendors={vendors}
+        vendors={allVendors}
         products={products}
       />
 

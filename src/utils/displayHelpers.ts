@@ -1,4 +1,4 @@
-import { MAIN_WAREHOUSE_PROJECT_ID } from '@/types';
+import { MAIN_WAREHOUSE_PROJECT_ID, Vendor, Supplier } from '../types';
 
 /**
  * Checks if a string looks like a raw database ID (Firestore auto ID, UUID, or internal code like vendor_001, site_009, MAT_001)
@@ -191,3 +191,74 @@ function hashCode(str: string): number {
   }
   return hash;
 }
+
+export function supplierToVendorRecord(sup: Supplier): Vendor {
+  return {
+    id: sup.supplierId || (sup as any).id || '',
+    shopId: sup.shopId,
+    name: sup.supplierName,
+    contactPerson: sup.contactPerson || '',
+    email: sup.email || '',
+    phone: sup.phone || '',
+    alternatePhone: sup.alternatePhone,
+    address: sup.address || '',
+    city: sup.city,
+    gstNumber: sup.gstNumber,
+    categories: [],
+    rating: 0,
+    status: sup.isActive !== false ? 'ACTIVE' : 'INACTIVE',
+    isActive: sup.isActive !== false,
+    notes: sup.notes
+  };
+}
+
+export function mergeVendorsAndSuppliers(
+  vendors: Vendor[] = [],
+  suppliers: Supplier[] = []
+): Vendor[] {
+  const byId = new Map<string, Vendor>();
+  vendors.forEach(v => {
+    if (v?.id) byId.set(v.id, v);
+  });
+  suppliers.forEach(sup => {
+    const sid = sup?.supplierId || (sup as any)?.id || '';
+    if (!sid || byId.has(sid)) return;
+    byId.set(sid, supplierToVendorRecord(sup));
+  });
+  return Array.from(byId.values());
+}
+
+export function resolveVendorOrSupplier(
+  vendorId?: string | null,
+  vendors: Vendor[] = [],
+  suppliers: Supplier[] = [],
+  fallbackName?: string | null
+): Vendor | undefined {
+  if (vendorId) {
+    const vend = vendors.find(v => v.id === vendorId);
+    if (vend) return vend;
+    const sup = suppliers.find(s => (s.supplierId || (s as any).id) === vendorId);
+    if (sup) return supplierToVendorRecord(sup);
+  }
+  if (fallbackName && !isRawId(fallbackName)) {
+    const norm = fallbackName.trim().toLowerCase();
+    const byName = vendors.find(v => (v.name || '').trim().toLowerCase() === norm);
+    if (byName) return byName;
+    const supByName = suppliers.find(s => (s.supplierName || '').trim().toLowerCase() === norm);
+    if (supByName) return supplierToVendorRecord(supByName);
+    return {
+      id: vendorId || '',
+      name: fallbackName,
+      contactPerson: '',
+      email: '',
+      phone: '',
+      address: '',
+      categories: [],
+      rating: 0,
+      status: 'ACTIVE',
+      isActive: true
+    };
+  }
+  return undefined;
+}
+

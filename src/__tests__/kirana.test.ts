@@ -14,8 +14,12 @@ import {
   StockMovement,
   GRN,
   SalesRecord,
+  SalesInvoice,
+  SalesReturn,
+  ReorderApprovalRecord,
   Supplier,
-  SupplierProductMapping
+  SupplierProductMapping,
+  Vendor
 } from '../types';
 import {
   calculateMovementChange,
@@ -32,7 +36,21 @@ import {
   computeRetailInventoryRows,
   filterAndSortRetailInventoryRows
 } from '../utils/inventory';
-import { ReorderCalculationEngine } from '../services/reorderEngine';
+import {
+  ReorderCalculationEngine,
+  resolveProductSupplier,
+  getSupplierMappingSummary,
+  groupReorderApprovalsBySupplier,
+  partitionApprovalsForSupplierPOs,
+  applySupplierMappingInMemory,
+  hasDuplicateActiveMapping,
+  formatAdsDisplay,
+  assertAuthorizedMappingAccess
+} from '../services/reorderEngine';
+import {
+  mergeVendorsAndSuppliers,
+  resolveVendorOrSupplier
+} from '../utils/displayHelpers';
 import { InventoryValuationService } from '../services/inventoryValuationService';
 
 console.log('====================================================');
@@ -1542,6 +1560,1748 @@ runTest('Retail Dashboard 10: Multi-shop isolation blocks Shop B products/stock/
   assert.equal(dashA.summary.totalInventoryValuation, 3000);
   assert.equal(dashA.rows[0].productId, prodA.id);
   assert.equal(dashA.rows.some(r => r.productId === prodB.id), false);
+});
+
+// =========================================================================
+// PRIORITY 1: REORDER ENGINE — DETERMINISTIC ZERO/LOW-STOCK THRESHOLD REORDER
+// =========================================================================
+
+runTest('Reorder Priority 1A: Zero-stock and low-stock products with no sales trigger NEEDS_REORDER without fabricating ADS', () => {
+  const shopId = 'shop_p1';
+  const zeroProd = makeProduct({
+    id: 'p_zero',
+    shopId,
+    name: 'Toor Dal 1kg',
+    sku: 'DAL-1KG',
+    minStockLevel: 10,
+    reorderLevel: 10,
+    purchasePrice: 140
+  });
+  const lowProd = makeProduct({
+    id: 'p_low',
+    shopId,
+    name: 'Mustard Oil 1L',
+    sku: 'OIL-1L',
+    minStockLevel: 10,
+    reorderLevel: 10,
+    purchasePrice: 165
+  });
+  const okProd = makeProduct({
+    id: 'p_ok',
+    shopId,
+    name: 'Salt 1kg',
+    sku: 'SALT-1KG',
+    minStockLevel: 10,
+    reorderLevel: 10,
+    purchasePrice: 24
+  });
+
+  const stocks: Stock[] = [
+    { id: getCanonicalStockDocId(shopId, 'p_zero'), shopId, productId: 'p_zero', projectId: MAIN_WAREHOUSE_PROJECT_ID, physicalStock: 0, reservedStock: 0, availableStock: 0, unitCost: 140, lastUpdated: '2026-11-28T00:00:00.000Z' } as any,
+    { id: getCanonicalStockDocId(shopId, 'p_low'), shopId, productId: 'p_low', projectId: MAIN_WAREHOUSE_PROJECT_ID, physicalStock: 4, reservedStock: 0, availableStock: 4, unitCost: 165, lastUpdated: '2026-11-28T00:00:00.000Z' } as any,
+    { id: getCanonicalStockDocId(shopId, 'p_ok'), shopId, productId: 'p_ok', projectId: MAIN_WAREHOUSE_PROJECT_ID, physicalStock: 12, reservedStock: 0, availableStock: 12, unitCost: 24, lastUpdated: '2026-11-28T00:00:00.000Z' } as any
+  ];
+
+  const recs = ReorderCalculationEngine.calculateRecommendations(
+    [zeroProd, lowProd, okProd],
+    stocks,
+    [],
+    [],
+    [],
+    [],
+    15,
+    shopId,
+    [],
+    [],
+    { salesInvoices: [], salesReturns: [] }
+  );
+
+  const zeroRec = recs.find(r => r.productId === 'p_zero')!;
+  assert.equal(zeroRec.ads, 0);
+  assert.equal(zeroRec.totalSold, 0);
+  assert.equal(zeroRec.validSalesDays, 0);
+  assert.equal(zeroRec.reorderThreshold, 10);
+  assert.equal(zeroRec.targetStock, 10);
+  assert.equal(zeroRec.rawNeeded, 10);
+  assert.equal(zeroRec.recommendedQty, 10);
+  assert.equal(zeroRec.estimatedCost, 1400);
+  assert.equal(zeroRec.status, 'NEEDS_REORDER');
+
+  const lowRec = recs.find(r => r.productId === 'p_low')!;
+  assert.equal(lowRec.ads, 0);
+  assert.equal(lowRec.rawNeeded, 6);
+  assert.equal(lowRec.recommendedQty, 6);
+  assert.equal(lowRec.status, 'NEEDS_REORDER');
+
+  const okRec = recs.find(r => r.productId === 'p_ok')!;
+  assert.equal(okRec.rawNeeded, 0);
+  assert.equal(okRec.recommendedQty, 0);
+  assert.equal(okRec.status, 'INSUFFICIENT_SALES_DATA');
+});
+
+runTest('Reorder Priority 1B: Pack size & MOQ apply to threshold reorder; incoming PO stock suppresses duplicate reorder; inactive/deleted excluded', () => {
+  const shopId = 'shop_p1b';
+  const sup: Supplier = {
+    supplierId: 'sup_1',
+    shopId,
+    supplierName: 'Metro Wholesale',
+    phone: '9876543210',
+    isActive: true,
+    createdAt: '2026-11-01T00:00:00.000Z',
+    updatedAt: '2026-11-01T00:00:00.000Z'
+  };
+  const prodPackMoq = makeProduct({
+    id: 'p_pack',
+    shopId,
+    name: 'Biscuit Pack',
+    sku: 'BIS-1',
+    reorderLevel: 10,
+    purchasePrice: 20
+  });
+  const prodIncoming = makeProduct({
+    id: 'p_inc',
+    shopId,
+    name: 'Sugar 5kg',
+    sku: 'SUG-5',
+    reorderLevel: 10,
+    purchasePrice: 220
+  });
+  const prodInactive = makeProduct({
+    id: 'p_inact',
+    shopId,
+    name: 'Old Tea',
+    sku: 'OLD-1',
+    status: 'INACTIVE' as any,
+    reorderLevel: 10
+  });
+  const prodDeleted = {
+    ...makeProduct({ id: 'p_del', shopId, name: 'Deleted Item', sku: 'DEL-1', reorderLevel: 10 }),
+    isDeleted: true
+  } as any;
+
+  const mapping: SupplierProductMapping = {
+    mappingId: 'map_1',
+    shopId,
+    supplierId: 'sup_1',
+    productId: 'p_pack',
+    purchasePrice: 18,
+    packSize: 6,
+    minimumOrderQuantity: 12,
+    leadTimeDays: 2,
+    isPreferred: true,
+    isActive: true,
+    createdAt: '2026-11-01T00:00:00.000Z',
+    updatedAt: '2026-11-01T00:00:00.000Z'
+  };
+
+  const openPo: PurchaseOrder = {
+    id: 'po_inc',
+    shopId,
+    poNumber: 'PO-INC-1',
+    projectId: MAIN_WAREHOUSE_PROJECT_ID,
+    vendorId: 'sup_1',
+    status: 'APPROVED',
+    items: [{ productId: 'p_inc', quantityOrdered: 12, quantityReceived: 0, unitPrice: 220, gstPercent: 0, discountPercent: 0 }],
+    totalAmount: 2640,
+    taxPercent: 0,
+    discountAmount: 0,
+    freightAmount: 0,
+    otherCharges: 0,
+    createdAt: '2026-11-28T00:00:00.000Z'
+  };
+
+  const stocks: Stock[] = [
+    { id: getCanonicalStockDocId(shopId, 'p_pack'), shopId, productId: 'p_pack', projectId: MAIN_WAREHOUSE_PROJECT_ID, physicalStock: 2, reservedStock: 0, availableStock: 2, unitCost: 18, lastUpdated: '2026-11-28T00:00:00.000Z' } as any,
+    { id: getCanonicalStockDocId(shopId, 'p_inc'), shopId, productId: 'p_inc', projectId: MAIN_WAREHOUSE_PROJECT_ID, physicalStock: 0, reservedStock: 0, availableStock: 0, unitCost: 220, lastUpdated: '2026-11-28T00:00:00.000Z' } as any
+  ];
+
+  const recs = ReorderCalculationEngine.calculateRecommendations(
+    [prodPackMoq, prodIncoming, prodInactive, prodDeleted],
+    stocks,
+    [],
+    [mapping],
+    [sup],
+    [openPo],
+    15,
+    shopId
+  );
+
+  assert.equal(recs.length, 2);
+  const packRec = recs.find(r => r.productId === 'p_pack')!;
+  // rawNeeded = 10 - 2 = 8 -> packMultiple = ceil(8/6)*6 = 12, moq = 12 => recommendedQty = 12
+  assert.equal(packRec.rawNeeded, 8);
+  assert.equal(packRec.recommendedQty, 12);
+  assert.equal(packRec.purchasePrice, 18);
+  assert.equal(packRec.estimatedCost, 216);
+  assert.equal(packRec.status, 'NEEDS_REORDER');
+
+  const incRec = recs.find(r => r.productId === 'p_inc')!;
+  assert.equal(incRec.currentStock, 0);
+  assert.equal(incRec.incomingStock, 12);
+  assert.equal(incRec.effectiveStock, 12);
+  assert.equal(incRec.rawNeeded, 0);
+  assert.equal(incRec.recommendedQty, 0);
+  assert.equal(incRec.status, 'SUFFICIENT_STOCK');
+});
+
+// =========================================================================
+// PRIORITY 2: POS SALES INTEGRATION — NO LEDGER DOUBLE COUNTING & RETURNS/DATE RULES
+// =========================================================================
+
+runTest('Reorder Priority 2A: Finalized POS invoices drive ADS & never double-count SALE_OUT stock movements', () => {
+  const shopId = 'shop_p2';
+  const prod = makeProduct({
+    id: 'p_atta',
+    shopId,
+    name: 'Ashirvaad Atta 5kg',
+    sku: 'ATT-5',
+    reorderLevel: 10,
+    purchasePrice: 240,
+    unitPrice: 280
+  });
+
+  // Initial opening 50, minus 20 via SALE_OUT movements corresponding to 2 finalized invoices (6 + 14) => stock = 30
+  const movements: StockMovement[] = [
+    { id: 'm_open', shopId, productId: 'p_atta', projectId: MAIN_WAREHOUSE_PROJECT_ID, type: MovementType.OPENING_STOCK, quantity: 50, referenceId: 'init', createdAt: '2026-11-01T00:00:00.000Z', unitPrice: 240 } as any,
+    { id: 'm_sale1', shopId, productId: 'p_atta', projectId: MAIN_WAREHOUSE_PROJECT_ID, type: MovementType.SALE_OUT, quantity: -6, referenceId: 'inv_1', createdAt: '2026-11-20T10:00:00.000Z' } as any,
+    { id: 'm_sale2', shopId, productId: 'p_atta', projectId: MAIN_WAREHOUSE_PROJECT_ID, type: MovementType.SALE_OUT, quantity: -14, referenceId: 'inv_2', createdAt: '2026-11-22T12:00:00.000Z' } as any
+  ];
+
+  const stock: Stock = {
+    id: getCanonicalStockDocId(shopId, 'p_atta'),
+    shopId,
+    productId: 'p_atta',
+    projectId: MAIN_WAREHOUSE_PROJECT_ID,
+    physicalStock: 30,
+    reservedStock: 0,
+    availableStock: 30,
+    unitCost: 240,
+    lastUpdated: '2026-11-22T12:00:00.000Z'
+  } as any;
+
+  const makeInv = (id: string, date: string, status: SalesInvoice['invoiceStatus'], qty: number): SalesInvoice => ({
+    id,
+    shopId,
+    invoiceNumber: `INV-${id}`,
+    invoiceDate: date,
+    paymentMode: 'Cash',
+    paymentStatus: 'PAID',
+    invoiceStatus: status,
+    lineItems: [{
+      productId: 'p_atta',
+      productName: 'Ashirvaad Atta 5kg',
+      sku: 'ATT-5',
+      uom: 'Bag',
+      quantity: qty,
+      unitSellingPrice: 280,
+      discountPercent: 0,
+      discountAmount: 0,
+      gstPercent: 0,
+      taxableAmount: qty * 280,
+      taxAmount: 0,
+      lineTotal: qty * 280
+    }],
+    subtotal: qty * 280,
+    totalDiscount: 0,
+    taxableAmount: qty * 280,
+    cgstAmount: 0,
+    sgstAmount: 0,
+    igstAmount: 0,
+    totalTax: 0,
+    additionalCharges: 0,
+    roundOff: 0,
+    grandTotal: qty * 280,
+    amountPaid: qty * 280,
+    balanceDue: 0,
+    createdAt: `${date}T10:00:00.000Z`,
+    finalizedAt: `${date}T10:00:00.000Z`
+  });
+
+  const invoices: SalesInvoice[] = [
+    makeInv('inv_1', '2026-11-20', 'FINALIZED', 6),
+    makeInv('inv_2', '2026-11-22', 'FINALIZED', 14),
+    makeInv('inv_cancel', '2026-11-23', 'CANCELLED', 50),
+    makeInv('inv_ret_status', '2026-11-24', 'RETURNED', 30)
+  ];
+
+  const recs = ReorderCalculationEngine.calculateRecommendations(
+    [prod],
+    [stock],
+    [],
+    [],
+    [],
+    [],
+    15,
+    shopId,
+    movements,
+    [],
+    { salesInvoices: invoices, salesReturns: [] }
+  );
+
+  const rec = recs[0];
+  assert.equal(rec.currentStock, 30);
+  // Only the two FINALIZED invoices (6 + 14 = 20) count; SALE_OUT movements are NOT double counted; CANCELLED/RETURNED ignored
+  assert.equal(rec.posSold, 20);
+  assert.equal(rec.importedSold, 0);
+  assert.equal(rec.totalSold, 20);
+  assert.equal(rec.validSalesDays, 2);
+  assert.equal(rec.observationWindowDays, 3);
+  assert.equal(rec.hasSalesHistory, true);
+  assert.ok(Math.abs(rec.ads - 20 / 3) < 1e-9);
+  // targetStock = max(ceil((20/3) * 15), 10) = 100; rawNeeded = 100 - 30 = 70
+  assert.equal(rec.targetStock, 100);
+  assert.equal(rec.rawNeeded, 70);
+  assert.equal(rec.recommendedQty, 70);
+  assert.equal(rec.status, 'AT_RISK');
+});
+
+runTest('Reorder Priority 2B: Sales returns deduct returned quantity and date-range + CSV merge respect boundaries', () => {
+  const shopId = 'shop_p2b';
+  const prod = makeProduct({
+    id: 'p_rice',
+    shopId,
+    name: 'Basmati Rice 1kg',
+    sku: 'RIC-1',
+    reorderLevel: 10,
+    purchasePrice: 90
+  });
+  const stock: Stock = {
+    id: getCanonicalStockDocId(shopId, 'p_rice'),
+    shopId,
+    productId: 'p_rice',
+    projectId: MAIN_WAREHOUSE_PROJECT_ID,
+    physicalStock: 5,
+    reservedStock: 0,
+    availableStock: 5,
+    unitCost: 90,
+    lastUpdated: '2026-11-28T00:00:00.000Z'
+  } as any;
+
+  const salesRecords: SalesRecord[] = [
+    {
+      salesRecordId: 'sr_old',
+      shopId,
+      importId: 'imp_1',
+      productId: 'p_rice',
+      productName: 'Basmati Rice 1kg',
+      quantitySold: 40,
+      unit: 'Kg',
+      saleDate: '2026-09-01', // outside [2026-11-01, 2026-11-30]
+      sourceRowNumber: 1,
+      createdAt: '2026-09-01T00:00:00.000Z',
+      createdBy: 'u1'
+    },
+    {
+      salesRecordId: 'sr_nov',
+      shopId,
+      importId: 'imp_2',
+      productId: 'p_rice',
+      productName: 'Basmati Rice 1kg',
+      quantitySold: 5,
+      unit: 'Kg',
+      saleDate: '2026-11-20', // same date as invoice inv_in -> shares distinct day
+      sourceRowNumber: 2,
+      createdAt: '2026-11-20T00:00:00.000Z',
+      createdBy: 'u1'
+    }
+  ];
+
+  const makeInv = (id: string, date: string, qty: number): SalesInvoice => ({
+    id,
+    shopId,
+    invoiceNumber: id,
+    invoiceDate: date,
+    paymentMode: 'UPI',
+    paymentStatus: 'PAID',
+    invoiceStatus: 'FINALIZED',
+    lineItems: [{
+      productId: 'p_rice',
+      productName: 'Basmati Rice 1kg',
+      sku: 'RIC-1',
+      uom: 'Kg',
+      quantity: qty,
+      unitSellingPrice: 120,
+      discountPercent: 0,
+      discountAmount: 0,
+      gstPercent: 0,
+      taxableAmount: qty * 120,
+      taxAmount: 0,
+      lineTotal: qty * 120
+    }],
+    subtotal: qty * 120,
+    totalDiscount: 0,
+    taxableAmount: qty * 120,
+    cgstAmount: 0,
+    sgstAmount: 0,
+    igstAmount: 0,
+    totalTax: 0,
+    additionalCharges: 0,
+    roundOff: 0,
+    grandTotal: qty * 120,
+    amountPaid: qty * 120,
+    balanceDue: 0,
+    createdAt: `${date}T11:00:00.000Z`,
+    finalizedAt: `${date}T11:00:00.000Z`
+  });
+
+  const invoices: SalesInvoice[] = [
+    makeInv('inv_out', '2026-08-15', 100), // outside range
+    makeInv('inv_in', '2026-11-20', 10),  // 10 sold, minus 3 returned = 7 net
+    makeInv('inv_in2', '2026-11-25', 8)   // 8 sold on distinct date
+  ];
+
+  const returns: SalesReturn[] = [{
+    id: 'ret_1',
+    shopId,
+    invoiceId: 'inv_in',
+    invoiceNumber: 'inv_in',
+    returnDate: '2026-11-21',
+    reason: 'Customer return',
+    condition: 'RESELLABLE',
+    returnedItems: [{ productId: 'p_rice', productName: 'Basmati Rice 1kg', quantity: 3, unitPrice: 120, refundAmount: 360, condition: 'RESELLABLE' }],
+    totalRefundAmount: 360,
+    processedBy: 'u1',
+    createdAt: '2026-11-21T00:00:00.000Z'
+  }];
+
+  const recs = ReorderCalculationEngine.calculateRecommendations(
+    [prod],
+    [stock],
+    salesRecords,
+    [],
+    [],
+    [],
+    15,
+    shopId,
+    [],
+    [],
+    {
+      salesInvoices: invoices,
+      salesReturns: returns,
+      startDate: '2026-11-01',
+      endDate: '2026-11-30'
+    }
+  );
+
+  const rec = recs[0];
+  assert.equal(rec.importedSold, 5);
+  assert.equal(rec.posSold, 15); // (10 - 3) + 8 = 15
+  assert.equal(rec.totalSold, 20);
+  // Distinct dates in window: 2026-11-20 (CSV + POS) & 2026-11-25 => 2 days over 30-day calendar window
+  assert.equal(rec.validSalesDays, 2);
+  assert.equal(rec.observationWindowDays, 30);
+  assert.ok(Math.abs(rec.ads - 20 / 30) < 1e-9);
+  assert.equal(rec.status, 'NEEDS_REORDER');
+});
+
+// =========================================================================
+// PRIORITY 3: SUPPLIER MAPPING, CATALOG FALLBACK & PO VENDOR RESOLUTION
+// =========================================================================
+
+runTest('Reorder Priority 3A: Explicit mapping vs catalog match fallback & getSupplierMappingSummary accuracy', () => {
+  const shopId = 'shop_p3';
+  const activeSupplier: Supplier = {
+    supplierId: 'sup_patel',
+    shopId,
+    supplierName: 'Patel Kirana Distributors',
+    phone: '9988776655',
+    isActive: true,
+    createdAt: '2026-11-01T00:00:00.000Z',
+    updatedAt: '2026-11-01T00:00:00.000Z'
+  };
+  const inactiveSupplier: Supplier = {
+    supplierId: 'sup_old',
+    shopId,
+    supplierName: 'Closed Agency',
+    phone: '9000000000',
+    isActive: false,
+    createdAt: '2026-11-01T00:00:00.000Z',
+    updatedAt: '2026-11-01T00:00:00.000Z'
+  };
+
+  const pExplicit = makeProduct({ id: 'p_exp', shopId, name: 'Ghee 1L', sku: 'GH-1', purchasePrice: 520 });
+  const pCatalogName = makeProduct({ id: 'p_cat_name', shopId, name: 'Jeera 500g', sku: 'JR-500', supplierName: '  patel kirana distributors ', purchasePrice: 180 });
+  const pCatalogId = makeProduct({ id: 'p_cat_id', shopId, name: 'Haldi 500g', sku: 'HL-500', supplierId: 'sup_patel', purchasePrice: 95 });
+  const pInactiveMapped = makeProduct({ id: 'p_inact_sup', shopId, name: 'Soap 100g', sku: 'SP-1', supplierId: 'sup_old', purchasePrice: 35 });
+
+  // Mapping where isActive is undefined (legacy doc) should still be treated as active; isActive: false should be ignored
+  const mappings: SupplierProductMapping[] = [
+    {
+      mappingId: 'map_exp',
+      shopId,
+      supplierId: 'sup_patel',
+      productId: 'p_exp',
+      purchasePrice: 500,
+      packSize: 4,
+      minimumOrderQuantity: 8,
+      leadTimeDays: 3,
+      isPreferred: true,
+      isActive: undefined as any,
+      createdAt: '2026-11-01T00:00:00.000Z',
+      updatedAt: '2026-11-01T00:00:00.000Z'
+    },
+    {
+      mappingId: 'map_disabled',
+      shopId,
+      supplierId: 'sup_patel',
+      productId: 'p_cat_name',
+      purchasePrice: 150,
+      packSize: 10,
+      minimumOrderQuantity: 10,
+      leadTimeDays: 5,
+      isPreferred: true,
+      isActive: false,
+      createdAt: '2026-11-01T00:00:00.000Z',
+      updatedAt: '2026-11-01T00:00:00.000Z'
+    }
+  ];
+
+  const resExplicit = resolveProductSupplier(pExplicit, mappings, [activeSupplier, inactiveSupplier]);
+  assert.equal(resExplicit.mappingSource, 'EXPLICIT_MAPPING');
+  assert.equal(resExplicit.preferredSupplier?.supplierId, 'sup_patel');
+  assert.equal(resExplicit.packSize, 4);
+  assert.equal(resExplicit.moq, 8);
+  assert.equal(resExplicit.purchasePrice, 500);
+
+  const resCatName = resolveProductSupplier(pCatalogName, mappings, [activeSupplier, inactiveSupplier]);
+  assert.equal(resCatName.mappingSource, 'CATALOG_MATCH');
+  assert.equal(resCatName.preferredSupplier?.supplierId, 'sup_patel');
+  assert.equal(resCatName.purchasePrice, 180);
+
+  const resCatId = resolveProductSupplier(pCatalogId, mappings, [activeSupplier, inactiveSupplier]);
+  assert.equal(resCatId.mappingSource, 'CATALOG_MATCH');
+  assert.equal(resCatId.preferredSupplier?.supplierId, 'sup_patel');
+
+  const resInactive = resolveProductSupplier(pInactiveMapped, mappings, [activeSupplier, inactiveSupplier]);
+  assert.equal(resInactive.mappingSource, 'NONE');
+  assert.equal(resInactive.preferredSupplier, null);
+
+  const summary = getSupplierMappingSummary(
+    activeSupplier,
+    mappings,
+    [pExplicit, pCatalogName, pCatalogId, pInactiveMapped]
+  );
+  assert.equal(summary.explicitMappings.length, 1);
+  assert.equal(summary.catalogMatchedProducts.length, 2);
+  assert.equal(summary.totalMappedCount, 3);
+});
+
+runTest('Reorder Priority 3B: Approval grouping accepts APPROVED & PENDING_APPROVAL and vendor resolver displays Supplier names', () => {
+  const approvals: ReorderApprovalRecord[] = [
+    {
+      approvalId: 'app_1',
+      shopId: 'shop_p3',
+      productId: 'p1',
+      productName: 'Dal 1kg',
+      supplierId: 'sup_patel',
+      supplierName: 'Patel Kirana Distributors',
+      recommendedQty: 10,
+      purchasePrice: 140,
+      estimatedCost: 1400,
+      status: 'APPROVED',
+      createdAt: '2026-11-28T00:00:00.000Z',
+      createdBy: 'u1'
+    },
+    {
+      approvalId: 'app_2',
+      shopId: 'shop_p3',
+      productId: 'p2',
+      productName: 'Oil 1L',
+      supplierId: 'sup_patel',
+      supplierName: 'Patel Kirana Distributors',
+      recommendedQty: 12,
+      purchasePrice: 160,
+      estimatedCost: 1920,
+      status: 'PENDING_APPROVAL',
+      createdAt: '2026-11-28T00:00:00.000Z',
+      createdBy: 'u1'
+    },
+    {
+      approvalId: 'app_rej',
+      shopId: 'shop_p3',
+      productId: 'p3',
+      productName: 'Rejected Item',
+      supplierId: 'sup_patel',
+      supplierName: 'Patel Kirana Distributors',
+      recommendedQty: 5,
+      purchasePrice: 50,
+      estimatedCost: 250,
+      status: 'REJECTED',
+      createdAt: '2026-11-28T00:00:00.000Z',
+      createdBy: 'u1'
+    }
+  ];
+
+  const grouped = groupReorderApprovalsBySupplier(['app_1', 'app_2', 'app_rej'], approvals);
+  assert.equal(Object.keys(grouped).length, 1);
+  assert.equal(grouped['sup_patel'].length, 2);
+  assert.equal(grouped['sup_patel'].some(a => a.approvalId === 'app_rej'), false);
+
+  const vendors: Vendor[] = [{
+    id: 'vend_legacy',
+    name: 'Legacy Vendor',
+    contactPerson: 'Raj',
+    email: 'raj@example.com',
+    phone: '9111111111',
+    address: 'Mumbai',
+    categories: [],
+    rating: 4,
+    status: 'ACTIVE'
+  }];
+  const suppliers: Supplier[] = [{
+    supplierId: 'sup_patel',
+    shopId: 'shop_p3',
+    supplierName: 'Patel Kirana Distributors',
+    phone: '9988776655',
+    gstNumber: '27ABCDE1234F1Z5',
+    isActive: true,
+    createdAt: '2026-11-01T00:00:00.000Z',
+    updatedAt: '2026-11-01T00:00:00.000Z'
+  }];
+
+  const merged = mergeVendorsAndSuppliers(vendors, suppliers);
+  assert.equal(merged.length, 2);
+  const resolvedSup = resolveVendorOrSupplier('sup_patel', merged, suppliers);
+  assert.equal(resolvedSup?.name, 'Patel Kirana Distributors');
+  assert.equal(resolvedSup?.phone, '9988776655');
+
+  const resolvedFallback = resolveVendorOrSupplier('sup_missing', vendors, [], 'Fallback Wholesale');
+  assert.equal(resolvedFallback?.name, 'Fallback Wholesale');
+});
+
+// =========================================================================
+// PHASE 3 REGRESSION SUITE: REORDER ENGINE & POS SALES VELOCITY INTEGRATION
+// =========================================================================
+
+runTest('Phase 3 (1 & 2): Zero-stock & below-threshold items (including blank reorderLevel fallback) trigger NEEDS_REORDER while dashboard keeps Out-of-Stock vs Low-Stock distinct', () => {
+  const shopId = 'shop_ph3_thresh';
+  const pZeroBlank = makeProduct({
+    id: 'p_zero_blank',
+    shopId,
+    name: 'Chana Dal 1kg',
+    sku: 'CD-1',
+    reorderLevel: '' as any, // blank string must NOT coerce to 0
+    minStockLevel: 10,
+    purchasePrice: 95
+  });
+  const pBelow = makeProduct({
+    id: 'p_below',
+    shopId,
+    name: 'Moong Dal 1kg',
+    sku: 'MD-1',
+    reorderLevel: 10,
+    minStockLevel: 5,
+    purchasePrice: 110
+  });
+
+  const stocks: Stock[] = [
+    { id: getCanonicalStockDocId(shopId, 'p_zero_blank'), shopId, productId: 'p_zero_blank', projectId: MAIN_WAREHOUSE_PROJECT_ID, physicalStock: 0, reservedStock: 0, availableStock: 0, unitCost: 95, lastUpdated: '2026-11-28T00:00:00.000Z' } as any,
+    { id: getCanonicalStockDocId(shopId, 'p_below'), shopId, productId: 'p_below', projectId: MAIN_WAREHOUSE_PROJECT_ID, physicalStock: 4, reservedStock: 0, availableStock: 4, unitCost: 110, lastUpdated: '2026-11-28T00:00:00.000Z' } as any
+  ];
+
+  // Confirm InventoryDashboard row computation keeps OUT_OF_STOCK separate from LOW_STOCK
+  const dash = computeRetailInventoryRows({
+    products: [pZeroBlank, pBelow],
+    stocks,
+    shopId,
+    movements: [],
+    pos: [],
+    grns: []
+  });
+  assert.equal(dash.summary.outOfStockProducts, 1);
+  assert.equal(dash.summary.lowStockProducts, 1);
+
+  const recs = ReorderCalculationEngine.calculateRecommendations(
+    [pZeroBlank, pBelow],
+    stocks,
+    [],
+    [],
+    [],
+    [],
+    15,
+    shopId
+  );
+
+  const rZero = recs.find(r => r.productId === 'p_zero_blank')!;
+  assert.equal(rZero.reorderThreshold, 10);
+  assert.equal(rZero.recommendedQty, 10);
+  assert.equal(rZero.status, 'NEEDS_REORDER');
+  assert.equal(rZero.ads, 0);
+  assert.equal(rZero.leadTimeDays, 0); // unmapped must not fabricate lead time
+
+  const rBelow = recs.find(r => r.productId === 'p_below')!;
+  assert.equal(rBelow.reorderThreshold, 10);
+  assert.equal(rBelow.rawNeeded, 6);
+  assert.equal(rBelow.recommendedQty, 6);
+  assert.equal(rBelow.status, 'NEEDS_REORDER');
+});
+
+runTest('Phase 3 (3 & 7): Sufficient stock with sales vs Insufficient sales data without sales history', () => {
+  const shopId = 'shop_ph3_status';
+  const pSufficient = makeProduct({ id: 'p_suff', shopId, name: 'Tata Salt', sku: 'SALT-1', reorderLevel: 10, purchasePrice: 24 });
+  const pNoSales = makeProduct({ id: 'p_nosales', shopId, name: 'Black Pepper', sku: 'PEP-1', reorderLevel: 10, purchasePrice: 300 });
+  const pNoThreshZero = makeProduct({ id: 'p_nothresh', shopId, name: 'New Item', sku: 'NEW-1', reorderLevel: 0, minStockLevel: 0, purchasePrice: 50 });
+
+  const stocks: Stock[] = [
+    { id: getCanonicalStockDocId(shopId, 'p_suff'), shopId, productId: 'p_suff', projectId: MAIN_WAREHOUSE_PROJECT_ID, physicalStock: 100, reservedStock: 0, availableStock: 100, unitCost: 24, lastUpdated: '2026-11-28T00:00:00.000Z' } as any,
+    { id: getCanonicalStockDocId(shopId, 'p_nosales'), shopId, productId: 'p_nosales', projectId: MAIN_WAREHOUSE_PROJECT_ID, physicalStock: 25, reservedStock: 0, availableStock: 25, unitCost: 300, lastUpdated: '2026-11-28T00:00:00.000Z' } as any,
+    { id: getCanonicalStockDocId(shopId, 'p_nothresh'), shopId, productId: 'p_nothresh', projectId: MAIN_WAREHOUSE_PROJECT_ID, physicalStock: 0, reservedStock: 0, availableStock: 0, unitCost: 50, lastUpdated: '2026-11-28T00:00:00.000Z' } as any
+  ];
+
+  const invoice: SalesInvoice = {
+    id: 'inv_suff',
+    shopId,
+    invoiceNumber: 'INV-S1',
+    invoiceDate: '2026-11-15',
+    paymentMode: 'Cash',
+    paymentStatus: 'PAID',
+    invoiceStatus: 'FINALIZED',
+    lineItems: [{
+      productId: 'p_suff',
+      productName: 'Tata Salt',
+      sku: 'SALT-1',
+      uom: 'Kg',
+      quantity: 30,
+      unitSellingPrice: 28,
+      discountPercent: 0,
+      discountAmount: 0,
+      gstPercent: 0,
+      taxableAmount: 840,
+      taxAmount: 0,
+      lineTotal: 840
+    }],
+    subtotal: 840,
+    totalDiscount: 0,
+    taxableAmount: 840,
+    cgstAmount: 0,
+    sgstAmount: 0,
+    igstAmount: 0,
+    totalTax: 0,
+    additionalCharges: 0,
+    roundOff: 0,
+    grandTotal: 840,
+    amountPaid: 840,
+    balanceDue: 0,
+    createdAt: '2026-11-15T00:00:00.000Z',
+    finalizedAt: '2026-11-15T00:00:00.000Z'
+  };
+
+  const recs = ReorderCalculationEngine.calculateRecommendations(
+    [pSufficient, pNoSales, pNoThreshZero],
+    stocks,
+    [],
+    [],
+    [],
+    [],
+    15,
+    shopId,
+    [],
+    [],
+    { salesInvoices: [invoice], observationWindowDays: 30 }
+  );
+
+  const rSuff = recs.find(r => r.productId === 'p_suff')!;
+  assert.equal(rSuff.hasSalesHistory, true);
+  assert.equal(rSuff.ads, 1); // 30 / 30
+  assert.equal(rSuff.targetStock, 15);
+  assert.equal(rSuff.recommendedQty, 0);
+  assert.equal(rSuff.status, 'SUFFICIENT_STOCK');
+
+  const rNoSales = recs.find(r => r.productId === 'p_nosales')!;
+  assert.equal(rNoSales.hasSalesHistory, false);
+  assert.equal(rNoSales.ads, 0);
+  assert.equal(rNoSales.leadTimeDemand, 0);
+  assert.equal(rNoSales.recommendedQty, 0);
+  assert.equal(rNoSales.status, 'INSUFFICIENT_SALES_DATA');
+
+  const rNoThresh = recs.find(r => r.productId === 'p_nothresh')!;
+  assert.equal(rNoThresh.hasSalesHistory, false);
+  assert.equal(rNoThresh.ads, 0);
+  assert.equal(rNoThresh.recommendedQty, 0);
+  assert.equal(rNoThresh.status, 'INSUFFICIENT_SALES_DATA');
+});
+
+runTest('Phase 3 (4, 5 & 6): Finalized POS (Timestamp/SKU fallback) drives ADS; DRAFT/CANCELLED/VOIDED/RETURNED excluded; only valid Returns deduct net sales', () => {
+  const shopId = 'shop_ph3_pos';
+  const prod = makeProduct({ id: 'p_tea', shopId, name: 'Assam Tea 500g', sku: 'TEA-500', reorderLevel: 5, purchasePrice: 180 });
+  const stock: Stock = {
+    id: getCanonicalStockDocId(shopId, 'p_tea'),
+    shopId,
+    productId: 'p_tea',
+    projectId: MAIN_WAREHOUSE_PROJECT_ID,
+    physicalStock: 10,
+    reservedStock: 0,
+    availableStock: 10,
+    unitCost: 180,
+    lastUpdated: '2026-11-28T00:00:00.000Z'
+  } as any;
+
+  const makeInv = (
+    id: string,
+    invoiceDate: any,
+    invoiceStatus: any,
+    qty: number,
+    productId = 'p_tea'
+  ): SalesInvoice => ({
+    id,
+    shopId,
+    invoiceNumber: `INV-${id}`,
+    invoiceDate,
+    paymentMode: 'Cash',
+    paymentStatus: 'PAID',
+    invoiceStatus,
+    lineItems: [{
+      productId,
+      productName: 'Assam Tea 500g',
+      sku: 'TEA-500',
+      uom: 'Pack',
+      quantity: qty,
+      unitSellingPrice: 220,
+      discountPercent: 0,
+      discountAmount: 0,
+      gstPercent: 0,
+      taxableAmount: qty * 220,
+      taxAmount: 0,
+      lineTotal: qty * 220
+    }],
+    subtotal: qty * 220,
+    totalDiscount: 0,
+    taxableAmount: qty * 220,
+    cgstAmount: 0,
+    sgstAmount: 0,
+    igstAmount: 0,
+    totalTax: 0,
+    additionalCharges: 0,
+    roundOff: 0,
+    grandTotal: qty * 220,
+    amountPaid: qty * 220,
+    balanceDue: 0,
+    createdAt: '2026-11-20T00:00:00.000Z',
+    finalizedAt: '2026-11-20T00:00:00.000Z'
+  });
+
+  const invoices: SalesInvoice[] = [
+    // Valid finalized invoice with serialized Firestore timestamp and SKU-only product match
+    makeInv('f1', { seconds: Math.floor(Date.parse('2026-11-10T10:00:00.000Z') / 1000) }, 'FINALIZED', 20, ''),
+    // Valid finalized invoice with DD/MM/YYYY date
+    makeInv('f2', '20/11/2026', 'FINALIZED', 15, 'p_tea'),
+    // Excluded invoice statuses
+    makeInv('d1', '2026-11-12', 'DRAFT', 50),
+    makeInv('c1', '2026-11-13', 'CANCELLED', 60),
+    makeInv('v1', '2026-11-14', 'VOIDED', 70),
+    makeInv('r1', '2026-11-15', 'RETURNED', 80)
+  ];
+
+  const returns: SalesReturn[] = [
+    {
+      id: 'ret_valid',
+      shopId,
+      invoiceId: 'f2',
+      invoiceNumber: 'INV-f2',
+      returnDate: '2026-11-21',
+      reason: 'Damaged seal',
+      condition: 'RESELLABLE',
+      returnedItems: [{ productId: 'p_tea', productName: 'Assam Tea 500g', quantity: 5, unitPrice: 220, refundAmount: 1100, condition: 'RESELLABLE' }],
+      totalRefundAmount: 1100,
+      processedBy: 'u1',
+      createdAt: '2026-11-21T00:00:00.000Z'
+    },
+    {
+      id: 'ret_rejected',
+      shopId,
+      invoiceId: 'f1',
+      invoiceNumber: 'INV-f1',
+      returnDate: '2026-11-21',
+      reason: 'Invalid claim',
+      condition: 'RESELLABLE',
+      status: 'REJECTED',
+      returnedItems: [{ productId: 'p_tea', productName: 'Assam Tea 500g', quantity: 10, unitPrice: 220, refundAmount: 2200, condition: 'RESELLABLE' }],
+      totalRefundAmount: 2200,
+      processedBy: 'u1',
+      createdAt: '2026-11-21T00:00:00.000Z'
+    } as any,
+    {
+      id: 'ret_pending',
+      shopId,
+      invoiceId: 'f1',
+      invoiceNumber: 'INV-f1',
+      returnDate: '2026-11-21',
+      reason: 'Awaiting manager',
+      condition: 'RESELLABLE',
+      status: 'PENDING',
+      returnedItems: [{ productId: 'p_tea', productName: 'Assam Tea 500g', quantity: 8, unitPrice: 220, refundAmount: 1760, condition: 'RESELLABLE' }],
+      totalRefundAmount: 1760,
+      processedBy: 'u1',
+      createdAt: '2026-11-21T00:00:00.000Z'
+    } as any
+  ];
+
+  const recs = ReorderCalculationEngine.calculateRecommendations(
+    [prod],
+    [stock],
+    [],
+    [],
+    [],
+    [],
+    15,
+    shopId,
+    [],
+    [],
+    { salesInvoices: invoices, salesReturns: returns, observationWindowDays: 30 }
+  );
+
+  const rec = recs[0];
+  // 20 (f1, unreturned because ret_rejected/ret_pending excluded) + (15 - 5) (f2 minus ret_valid) = 30
+  assert.equal(rec.posSold, 30);
+  assert.equal(rec.totalSold, 30);
+  assert.equal(rec.observationWindowDays, 30);
+  assert.equal(rec.ads, 1);
+  assert.equal(rec.targetStock, 15);
+  assert.equal(rec.recommendedQty, 5);
+});
+
+runTest('Phase 3 (8 & 9): Duplicate sales source protection (invoices, CSV overlap, SALE_OUT, PO/GRN) & incoming PO stock behavior', () => {
+  const shopId = 'shop_ph3_dedupe';
+  const prod = makeProduct({ id: 'p_oil', shopId, name: 'Sunflower Oil 1L', sku: 'OIL-1', reorderLevel: 10, purchasePrice: 130 });
+  const prodIncZero = makeProduct({ id: 'p_inc_zero', shopId, name: 'Zero With PO', sku: 'ZPO-1', reorderLevel: 10, purchasePrice: 90 });
+
+  const stocks: Stock[] = [
+    { id: getCanonicalStockDocId(shopId, 'p_oil'), shopId, productId: 'p_oil', projectId: MAIN_WAREHOUSE_PROJECT_ID, physicalStock: 20, reservedStock: 0, availableStock: 20, unitCost: 130, lastUpdated: '2026-11-28T00:00:00.000Z' } as any,
+    { id: getCanonicalStockDocId(shopId, 'p_inc_zero'), shopId, productId: 'p_inc_zero', projectId: MAIN_WAREHOUSE_PROJECT_ID, physicalStock: 0, reservedStock: 0, availableStock: 0, unitCost: 90, lastUpdated: '2026-11-28T00:00:00.000Z' } as any
+  ];
+
+  const movements: StockMovement[] = [
+    { id: 'm1', shopId, productId: 'p_oil', projectId: MAIN_WAREHOUSE_PROJECT_ID, type: MovementType.SALE_OUT, quantity: -100, referenceId: 'inv_dup', createdAt: '2026-11-20T00:00:00.000Z' } as any,
+    { id: 'm2', shopId, productId: 'p_oil', projectId: MAIN_WAREHOUSE_PROJECT_ID, type: MovementType.STOCK_OUT, quantity: -50, referenceId: 'other', createdAt: '2026-11-21T00:00:00.000Z' } as any
+  ];
+
+  const po: PurchaseOrder = {
+    id: 'po_1',
+    shopId,
+    poNumber: 'PO-001',
+    projectId: MAIN_WAREHOUSE_PROJECT_ID,
+    vendorId: 'sup_1',
+    status: 'APPROVED',
+    items: [
+      { productId: 'p_oil', quantityOrdered: 25, quantityReceived: 0, unitPrice: 130, gstPercent: 0, discountPercent: 0 },
+      { productId: 'p_inc_zero', quantityOrdered: 15, quantityReceived: 0, unitPrice: 90, gstPercent: 0, discountPercent: 0 }
+    ],
+    totalAmount: 4600,
+    taxPercent: 0,
+    discountAmount: 0,
+    freightAmount: 0,
+    otherCharges: 0,
+    createdAt: '2026-11-25T00:00:00.000Z'
+  };
+
+  const grns: GRN[] = [{
+    id: 'grn_1',
+    shopId,
+    grnNumber: 'GRN-001',
+    poId: 'po_1',
+    projectId: MAIN_WAREHOUSE_PROJECT_ID,
+    items: [{ productId: 'p_oil', quantityReceived: 5, unitPrice: 130 }],
+    receivedDate: '2026-11-26',
+    receivedBy: 'u1',
+    createdAt: '2026-11-26T00:00:00.000Z'
+  } as any];
+
+  const dupInvoice = (id: string, invoiceNumber: string): SalesInvoice => ({
+    id,
+    shopId,
+    invoiceNumber,
+    idempotencyKey: 'idem_key_1',
+    invoiceDate: '2026-11-20',
+    paymentMode: 'Cash',
+    paymentStatus: 'PAID',
+    invoiceStatus: 'FINALIZED',
+    lineItems: [{
+      productId: 'p_oil',
+      productName: 'Sunflower Oil 1L',
+      sku: 'OIL-1',
+      uom: 'L',
+      quantity: 12,
+      unitSellingPrice: 150,
+      discountPercent: 0,
+      discountAmount: 0,
+      gstPercent: 0,
+      taxableAmount: 1800,
+      taxAmount: 0,
+      lineTotal: 1800
+    }],
+    subtotal: 1800,
+    totalDiscount: 0,
+    taxableAmount: 1800,
+    cgstAmount: 0,
+    sgstAmount: 0,
+    igstAmount: 0,
+    totalTax: 0,
+    additionalCharges: 0,
+    roundOff: 0,
+    grandTotal: 1800,
+    amountPaid: 1800,
+    balanceDue: 0,
+    createdAt: '2026-11-20T00:00:00.000Z',
+    finalizedAt: '2026-11-20T00:00:00.000Z'
+  });
+
+  const salesRecords: SalesRecord[] = [
+    { salesRecordId: 'sr_1', shopId, importId: 'imp_1', productId: 'p_oil', productName: 'Sunflower Oil 1L', quantitySold: 6, unit: 'L', saleDate: '2026-11-22', sourceRowNumber: 1, createdAt: '2026-11-22T00:00:00.000Z', createdBy: 'u1' },
+    // Duplicate salesRecordId should be ignored
+    { salesRecordId: 'sr_1', shopId, importId: 'imp_1', productId: 'p_oil', productName: 'Sunflower Oil 1L', quantitySold: 6, unit: 'L', saleDate: '2026-11-22', sourceRowNumber: 1, createdAt: '2026-11-22T00:00:00.000Z', createdBy: 'u1' },
+    // Imported record linked to same invoice should be ignored
+    { salesRecordId: 'sr_inv', shopId, importId: 'imp_1', productId: 'p_oil', productName: 'Sunflower Oil 1L', quantitySold: 12, unit: 'L', saleDate: '2026-11-20', invoiceNumber: 'INV-DUP-1', sourceRowNumber: 2, createdAt: '2026-11-20T00:00:00.000Z', createdBy: 'u1' } as any
+  ];
+
+  const recs = ReorderCalculationEngine.calculateRecommendations(
+    [prod, prodIncZero],
+    stocks,
+    salesRecords,
+    [],
+    [],
+    [po],
+    15,
+    shopId,
+    movements,
+    grns,
+    {
+      salesInvoices: [dupInvoice('inv_a', 'INV-DUP-1'), dupInvoice('inv_b', 'INV-DUP-2')],
+      observationWindowDays: 30
+    }
+  );
+
+  const rOil = recs.find(r => r.productId === 'p_oil')!;
+  assert.equal(rOil.posSold, 12);
+  assert.equal(rOil.importedSold, 6);
+  assert.equal(rOil.totalSold, 18); // PO/GRN/SALE_OUT/STOCK_OUT/dup invoice/dup salesRecord NOT double counted
+
+  const rIncZero = recs.find(r => r.productId === 'p_inc_zero')!;
+  assert.equal(rIncZero.currentStock, 0);
+  assert.equal(rIncZero.incomingStock, 15);
+  assert.equal(rIncZero.effectiveStock, 15);
+  assert.equal(rIncZero.recommendedQty, 0);
+  assert.equal(rIncZero.status, 'SUFFICIENT_STOCK');
+});
+
+runTest('Phase 3 (10): Cross-shop sales, returns, mappings, and stock isolation', () => {
+  const shopA = 'shop_A_iso';
+  const shopB = 'shop_B_iso';
+
+  const prodA = makeProduct({ id: 'p_shared_like', shopId: shopA, name: 'Rava 1kg', sku: 'RAV-1', reorderLevel: 10, purchasePrice: 50 });
+  const prodB = makeProduct({ id: 'p_b_only', shopId: shopB, name: 'Rava 1kg B', sku: 'RAV-1', reorderLevel: 10, purchasePrice: 50 });
+
+  const stocks: Stock[] = [
+    { id: getCanonicalStockDocId(shopA, 'p_shared_like'), shopId: shopA, productId: 'p_shared_like', projectId: MAIN_WAREHOUSE_PROJECT_ID, physicalStock: 5, reservedStock: 0, availableStock: 5, unitCost: 50, lastUpdated: '2026-11-28T00:00:00.000Z' } as any,
+    { id: getCanonicalStockDocId(shopB, 'p_shared_like'), shopId: shopB, productId: 'p_shared_like', projectId: MAIN_WAREHOUSE_PROJECT_ID, physicalStock: 500, reservedStock: 0, availableStock: 500, unitCost: 50, lastUpdated: '2026-11-28T00:00:00.000Z' } as any
+  ];
+
+  const shopBInvoice: SalesInvoice = {
+    id: 'inv_shop_b',
+    shopId: shopB,
+    invoiceNumber: 'INV-B1',
+    invoiceDate: '2026-11-20',
+    paymentMode: 'Cash',
+    paymentStatus: 'PAID',
+    invoiceStatus: 'FINALIZED',
+    lineItems: [{
+      productId: 'p_shared_like',
+      productName: 'Rava 1kg',
+      sku: 'RAV-1',
+      uom: 'Kg',
+      quantity: 300,
+      unitSellingPrice: 60,
+      discountPercent: 0,
+      discountAmount: 0,
+      gstPercent: 0,
+      taxableAmount: 18000,
+      taxAmount: 0,
+      lineTotal: 18000
+    }],
+    subtotal: 18000,
+    totalDiscount: 0,
+    taxableAmount: 18000,
+    cgstAmount: 0,
+    sgstAmount: 0,
+    igstAmount: 0,
+    totalTax: 0,
+    additionalCharges: 0,
+    roundOff: 0,
+    grandTotal: 18000,
+    amountPaid: 18000,
+    balanceDue: 0,
+    createdAt: '2026-11-20T00:00:00.000Z',
+    finalizedAt: '2026-11-20T00:00:00.000Z'
+  };
+
+  const shopBSalesRecord: SalesRecord = {
+    salesRecordId: 'sr_b',
+    shopId: shopB,
+    importId: 'imp_b',
+    productId: 'p_shared_like',
+    productName: 'Rava 1kg',
+    quantitySold: 200,
+    unit: 'Kg',
+    saleDate: '2026-11-20',
+    sourceRowNumber: 1,
+    createdAt: '2026-11-20T00:00:00.000Z',
+    createdBy: 'u_b'
+  };
+
+  const recsA = ReorderCalculationEngine.calculateRecommendations(
+    [prodA, prodB],
+    stocks,
+    [shopBSalesRecord],
+    [],
+    [],
+    [],
+    15,
+    shopA,
+    [],
+    [],
+    { salesInvoices: [shopBInvoice], observationWindowDays: 30 }
+  );
+
+  assert.equal(recsA.length, 1);
+  assert.equal(recsA[0].productId, 'p_shared_like');
+  assert.equal(recsA[0].currentStock, 5);
+  assert.equal(recsA[0].totalSold, 0);
+  assert.equal(recsA[0].ads, 0);
+  assert.equal(recsA[0].recommendedQty, 5); // solely from Shop A's threshold 10 - 5
+});
+
+runTest('Phase 3 (11): Full replenishment formula integrates ADS, observationWindowDays, targetCoverageDays, leadTimeDays, safetyStock, packSize, and MOQ', () => {
+  const shopId = 'shop_ph3_formula';
+  const sup: Supplier = {
+    supplierId: 'sup_formula',
+    shopId,
+    supplierName: 'Deccan Agro',
+    phone: '9999988888',
+    isActive: true,
+    createdAt: '2026-11-01T00:00:00.000Z',
+    updatedAt: '2026-11-01T00:00:00.000Z'
+  };
+  const prod = makeProduct({
+    id: 'p_formula',
+    shopId,
+    name: 'Poha 1kg',
+    sku: 'POH-1',
+    reorderLevel: 10,
+    safetyStock: 6,
+    purchasePrice: 60
+  } as any);
+
+  const mapping: SupplierProductMapping = {
+    mappingId: 'map_formula',
+    shopId,
+    supplierId: 'sup_formula',
+    productId: 'p_formula',
+    purchasePrice: 55,
+    packSize: 10,
+    minimumOrderQuantity: 60,
+    leadTimeDays: 5,
+    isPreferred: true,
+    isActive: true,
+    createdAt: '2026-11-01T00:00:00.000Z',
+    updatedAt: '2026-11-01T00:00:00.000Z'
+  };
+
+  const stock: Stock = {
+    id: getCanonicalStockDocId(shopId, 'p_formula'),
+    shopId,
+    productId: 'p_formula',
+    projectId: MAIN_WAREHOUSE_PROJECT_ID,
+    physicalStock: 10,
+    reservedStock: 0,
+    availableStock: 10,
+    unitCost: 55,
+    lastUpdated: '2026-11-28T00:00:00.000Z'
+  } as any;
+
+  const openPo: PurchaseOrder = {
+    id: 'po_form',
+    shopId,
+    poNumber: 'PO-F1',
+    projectId: MAIN_WAREHOUSE_PROJECT_ID,
+    vendorId: 'sup_formula',
+    status: 'APPROVED',
+    items: [{ productId: 'p_formula', quantityOrdered: 5, quantityReceived: 0, unitPrice: 55, gstPercent: 0, discountPercent: 0 }],
+    totalAmount: 275,
+    taxPercent: 0,
+    discountAmount: 0,
+    freightAmount: 0,
+    otherCharges: 0,
+    createdAt: '2026-11-25T00:00:00.000Z'
+  };
+
+  const invoice: SalesInvoice = {
+    id: 'inv_form',
+    shopId,
+    invoiceNumber: 'INV-F1',
+    invoiceDate: '2026-11-20',
+    paymentMode: 'UPI',
+    paymentStatus: 'PAID',
+    invoiceStatus: 'FINALIZED',
+    lineItems: [{
+      productId: 'p_formula',
+      productName: 'Poha 1kg',
+      sku: 'POH-1',
+      uom: 'Kg',
+      quantity: 60,
+      unitSellingPrice: 75,
+      discountPercent: 0,
+      discountAmount: 0,
+      gstPercent: 0,
+      taxableAmount: 4500,
+      taxAmount: 0,
+      lineTotal: 4500
+    }],
+    subtotal: 4500,
+    totalDiscount: 0,
+    taxableAmount: 4500,
+    cgstAmount: 0,
+    sgstAmount: 0,
+    igstAmount: 0,
+    totalTax: 0,
+    additionalCharges: 0,
+    roundOff: 0,
+    grandTotal: 4500,
+    amountPaid: 4500,
+    balanceDue: 0,
+    createdAt: '2026-11-20T00:00:00.000Z',
+    finalizedAt: '2026-11-20T00:00:00.000Z'
+  };
+
+  // ADS = 60 / 30 = 2/day
+  // leadTimeDays = 5 => leadTimeDemand = ceil(2 * 5) = 10
+  // safetyStock = 6, reorderThreshold = 10 => thresholdTarget = 16, reorderPoint = 16 + 10 = 26
+  // targetCoverageDays = 15 => velocityTarget = ceil(2 * (15 + 5)) + 6 = 46 => targetStock = max(46, 16) = 46
+  // effectiveStock = 10 + 5 = 15 <= reorderPoint (26) => status = NEEDS_REORDER
+  // rawNeeded = 46 - 15 = 31 => packSize 10 -> 40, MOQ 60 -> 60
+  const recs = ReorderCalculationEngine.calculateRecommendations(
+    [prod],
+    [stock],
+    [],
+    [mapping],
+    [sup],
+    [openPo],
+    15,
+    shopId,
+    [],
+    [],
+    { salesInvoices: [invoice], observationWindowDays: 30 }
+  );
+
+  const rec = recs[0];
+  assert.equal(rec.ads, 2);
+  assert.equal(rec.leadTimeDays, 5);
+  assert.equal(rec.leadTimeDemand, 10);
+  assert.equal(rec.safetyStock, 6);
+  assert.equal(rec.reorderPoint, 26);
+  assert.equal(rec.targetStock, 46);
+  assert.equal(rec.effectiveStock, 15);
+  assert.equal(rec.rawNeeded, 31);
+  assert.equal(rec.recommendedQty, 60);
+  assert.equal(rec.estimatedCost, 60 * 55);
+  assert.equal(rec.status, 'NEEDS_REORDER');
+});
+
+// =========================================================================
+// PHASE 4 REGRESSION SUITE: SUPPLIER-PRODUCT MAPPING & REORDER INTEGRATION
+// =========================================================================
+
+runTest('Phase 4 (1): Creating valid supplier-product mapping with and without optional attributes', () => {
+  const shopId = 'shop_ph4_create';
+  const owner = { uid: 'u_owner', role: 'OWNER', shopId };
+  const sup: Supplier = {
+    supplierId: 'sup_shree',
+    shopId,
+    supplierName: 'Shree Agency',
+    phone: '9876543210',
+    isActive: true,
+    createdAt: '2026-11-01T00:00:00.000Z',
+    updatedAt: '2026-11-01T00:00:00.000Z'
+  };
+  const prodFull = makeProduct({ id: 'p_full', shopId, name: 'Tata Salt 1kg', sku: 'SALT-1', purchasePrice: 22 });
+  const prodMin = makeProduct({ id: 'p_min', shopId, name: 'Loose Rice', sku: 'RICE-L', purchasePrice: undefined as any, unitPrice: 60 });
+
+  const step1 = applySupplierMappingInMemory(
+    [],
+    shopId,
+    {
+      supplierId: 'sup_shree',
+      productId: 'p_full',
+      supplierProductCode: 'SA-SALT-1',
+      purchasePrice: 21.5,
+      packSize: 10,
+      minimumOrderQuantity: 20,
+      leadTimeDays: 3,
+      isPreferred: true
+    },
+    owner,
+    { suppliers: [sup], products: [prodFull, prodMin], mappingId: 'map_full', now: '2026-12-01T00:00:00.000Z' }
+  );
+
+  assert.equal(step1.mapping.purchasePrice, 21.5);
+  assert.equal(step1.mapping.packSize, 10);
+  assert.equal(step1.mapping.minimumOrderQuantity, 20);
+  assert.equal(step1.mapping.leadTimeDays, 3);
+  assert.equal(step1.mapping.isPreferred, true);
+  assert.equal(step1.mapping.isActive, true);
+
+  const step2 = applySupplierMappingInMemory(
+    step1.nextMappings,
+    shopId,
+    {
+      supplierId: 'sup_shree',
+      productId: 'p_min',
+      packSize: 1,
+      purchasePrice: '',
+      minimumOrderQuantity: '',
+      leadTimeDays: '',
+      isPreferred: true
+    },
+    owner,
+    { suppliers: [sup], products: [prodFull, prodMin], mappingId: 'map_min', now: '2026-12-01T00:00:00.000Z' }
+  );
+
+  assert.equal(step2.mapping.purchasePrice, null);
+  assert.equal(step2.mapping.minimumOrderQuantity, null);
+  assert.equal(step2.mapping.leadTimeDays, null);
+  assert.equal(step2.nextMappings.length, 2);
+
+  const summary = getSupplierMappingSummary(sup, step2.nextMappings, [prodFull, prodMin]);
+  assert.equal(summary.totalMappedCount, 2);
+  assert.equal(summary.preferredCount, 2);
+});
+
+runTest('Phase 4 (2): Duplicate active mapping prevention allows inactive coexistence and clean reactivation', () => {
+  const shopId = 'shop_ph4_dup';
+  const manager = { uid: 'u_mgr', role: 'MANAGER', shopId };
+  const sup: Supplier = {
+    supplierId: 'sup_1',
+    shopId,
+    supplierName: 'Shree Agency',
+    phone: '9876543210',
+    isActive: true,
+    createdAt: '2026-11-01T00:00:00.000Z',
+    updatedAt: '2026-11-01T00:00:00.000Z'
+  };
+  const prod = makeProduct({ id: 'p_1', shopId, name: 'Dal 1kg', sku: 'DAL-1' });
+
+  const { nextMappings } = applySupplierMappingInMemory(
+    [],
+    shopId,
+    { supplierId: 'sup_1', productId: 'p_1', packSize: 5, purchasePrice: 110, isPreferred: true },
+    manager,
+    { suppliers: [sup], products: [prod], mappingId: 'map_a' }
+  );
+
+  assert.equal(hasDuplicateActiveMapping(nextMappings, shopId, 'sup_1', 'p_1'), true);
+  assert.throws(
+    () =>
+      applySupplierMappingInMemory(
+        nextMappings,
+        shopId,
+        { supplierId: 'sup_1', productId: 'p_1', packSize: 10, purchasePrice: 108 },
+        manager,
+        { suppliers: [sup], products: [prod], mappingId: 'map_b' }
+      ),
+    /An active mapping for this supplier and product already exists/
+  );
+
+  // Deactivate map_a -> another active mapping can now be created cleanly
+  const deactivated = nextMappings.map(m => ({ ...m, isActive: false, isPreferred: false }));
+  const recreated = applySupplierMappingInMemory(
+    deactivated,
+    shopId,
+    { supplierId: 'sup_1', productId: 'p_1', packSize: 10, purchasePrice: 108, isPreferred: true },
+    manager,
+    { suppliers: [sup], products: [prod], mappingId: 'map_c' }
+  );
+  assert.equal(recreated.mapping.isActive, true);
+  assert.equal(recreated.mapping.mappingId, 'map_c');
+});
+
+runTest('Phase 4 (3): Cross-shop access denial and unauthorized STAFF role denial', () => {
+  const shopA = 'shop_ph4_A';
+  const shopB = 'shop_ph4_B';
+  const ownerA = { uid: 'u_owner_a', role: 'OWNER', shopId: shopA };
+  const staffA = { uid: 'u_staff_a', role: 'STAFF', shopId: shopA };
+
+  const supB: Supplier = {
+    supplierId: 'sup_b',
+    shopId: shopB,
+    supplierName: 'Beta Wholesale',
+    phone: '9000000001',
+    isActive: true,
+    createdAt: '2026-11-01T00:00:00.000Z',
+    updatedAt: '2026-11-01T00:00:00.000Z'
+  };
+  const prodA = makeProduct({ id: 'p_a', shopId: shopA, name: 'Ghee 500ml', sku: 'GH-500' });
+
+  assert.throws(
+    () => assertAuthorizedMappingAccess(shopA, staffA),
+    /Only authorized Owners or Managers/
+  );
+
+  assert.throws(
+    () =>
+      applySupplierMappingInMemory(
+        [],
+        shopA,
+        { supplierId: 'sup_b', productId: 'p_a', packSize: 1 },
+        ownerA,
+        { suppliers: [supB], products: [prodA] }
+      ),
+    /Cross-shop access denied/
+  );
+
+  assert.throws(
+    () =>
+      applySupplierMappingInMemory(
+        [],
+        shopB,
+        { supplierId: 'sup_b', productId: 'p_a', packSize: 1 },
+        ownerA,
+        { suppliers: [supB], products: [prodA] }
+      ),
+    /Cross-shop access denied/
+  );
+});
+
+runTest('Phase 4 (4): Multiple suppliers per product allowed while enforcing single preferred supplier per product and shop', () => {
+  const shopA = 'shop_ph4_pref_A';
+  const shopB = 'shop_ph4_pref_B';
+  const ownerA = { uid: 'u_a', role: 'OWNER', shopId: shopA };
+  const ownerB = { uid: 'u_b', role: 'OWNER', shopId: shopB };
+
+  const sup1: Supplier = { supplierId: 'sup_1', shopId: shopA, supplierName: 'Shree Agency', phone: '9111', isActive: true, createdAt: '2026-11-01T00:00:00.000Z', updatedAt: '2026-11-01T00:00:00.000Z' };
+  const sup2: Supplier = { supplierId: 'sup_2', shopId: shopA, supplierName: 'Metro Traders', phone: '9222', isActive: true, createdAt: '2026-11-01T00:00:00.000Z', updatedAt: '2026-11-01T00:00:00.000Z' };
+  const supB: Supplier = { supplierId: 'sup_b', shopId: shopB, supplierName: 'Other Shop Agency', phone: '9333', isActive: true, createdAt: '2026-11-01T00:00:00.000Z', updatedAt: '2026-11-01T00:00:00.000Z' };
+
+  const prodA = makeProduct({ id: 'prod_common', shopId: shopA, name: 'Sugar 1kg', sku: 'SUG-1' });
+  const prodB = makeProduct({ id: 'prod_common', shopId: shopB, name: 'Sugar 1kg B', sku: 'SUG-1' });
+
+  let allMappings: SupplierProductMapping[] = [];
+
+  // Map Shop B's product first as preferred
+  allMappings = applySupplierMappingInMemory(
+    allMappings,
+    shopB,
+    { supplierId: 'sup_b', productId: 'prod_common', packSize: 1, purchasePrice: 44, isPreferred: true },
+    ownerB,
+    { suppliers: [supB], products: [prodB], mappingId: 'map_b1' }
+  ).nextMappings;
+
+  // Map Shop A supplier 1 as preferred
+  allMappings = applySupplierMappingInMemory(
+    allMappings,
+    shopA,
+    { supplierId: 'sup_1', productId: 'prod_common', packSize: 1, purchasePrice: 42, isPreferred: true },
+    ownerA,
+    { suppliers: [sup1, sup2], products: [prodA], mappingId: 'map_a1' }
+  ).nextMappings;
+
+  // Map Shop A supplier 2 as preferred -> clears map_a1.isPreferred, leaves map_b1.isPreferred intact
+  allMappings = applySupplierMappingInMemory(
+    allMappings,
+    shopA,
+    { supplierId: 'sup_2', productId: 'prod_common', packSize: 5, purchasePrice: 40, isPreferred: true },
+    ownerA,
+    { suppliers: [sup1, sup2], products: [prodA], mappingId: 'map_a2' }
+  ).nextMappings;
+
+  const shopAPreferred = allMappings.filter(m => m.shopId === shopA && m.productId === 'prod_common' && m.isPreferred);
+  assert.equal(shopAPreferred.length, 1);
+  assert.equal(shopAPreferred[0].supplierId, 'sup_2');
+
+  const shopBPreferred = allMappings.filter(m => m.shopId === shopB && m.productId === 'prod_common' && m.isPreferred);
+  assert.equal(shopBPreferred.length, 1);
+  assert.equal(shopBPreferred[0].supplierId, 'sup_b');
+
+  // If Shop A has 2 active mappings and NEITHER is preferred, resolveProductSupplier must NOT pick an arbitrary supplier
+  const noPreferredMappings = allMappings.map(m => (m.shopId === shopA ? { ...m, isPreferred: false } : m));
+  const resolvedNoPref = resolveProductSupplier(prodA, noPreferredMappings, [sup1, sup2]);
+  assert.equal(resolvedNoPref.mappedSupplierCount, 2);
+  assert.equal(resolvedNoPref.preferredSupplier, null);
+  assert.equal(resolvedNoPref.mappingSource, 'NONE');
+});
+
+runTest('Phase 4 (5): Missing MOQ, purchase cost, and lead time are not fabricated in mapping or reorder output', () => {
+  const shopId = 'shop_ph4_missing';
+  const sup: Supplier = { supplierId: 'sup_1', shopId, supplierName: 'Shree Agency', phone: '9111', isActive: true, createdAt: '2026-11-01T00:00:00.000Z', updatedAt: '2026-11-01T00:00:00.000Z' };
+  const prod = makeProduct({
+    id: 'p_missing',
+    shopId,
+    name: 'Elaichi 100g',
+    sku: 'ELA-100',
+    reorderLevel: 10,
+    purchasePrice: undefined as any,
+    unitPrice: 250
+  });
+  const stock: Stock = {
+    id: getCanonicalStockDocId(shopId, 'p_missing'),
+    shopId,
+    productId: 'p_missing',
+    projectId: MAIN_WAREHOUSE_PROJECT_ID,
+    physicalStock: 0,
+    reservedStock: 0,
+    availableStock: 0,
+    lastUpdated: '2026-12-01T00:00:00.000Z'
+  } as any;
+
+  const { mapping } = applySupplierMappingInMemory(
+    [],
+    shopId,
+    {
+      supplierId: 'sup_1',
+      productId: 'p_missing',
+      packSize: 2,
+      purchasePrice: null,
+      minimumOrderQuantity: null,
+      leadTimeDays: null,
+      isPreferred: true
+    },
+    { uid: 'u1', role: 'OWNER', shopId },
+    { suppliers: [sup], products: [prod], mappingId: 'map_missing' }
+  );
+
+  const recs = ReorderCalculationEngine.calculateRecommendations(
+    [prod],
+    [stock],
+    [],
+    [mapping],
+    [sup],
+    [],
+    15,
+    shopId
+  );
+
+  const rec = recs[0];
+  assert.equal(rec.preferredSupplier?.supplierId, 'sup_1');
+  assert.equal(rec.purchaseCostConfigured, false);
+  assert.equal(rec.moqConfigured, false);
+  assert.equal(rec.leadTimeConfigured, false);
+  assert.equal(rec.moq, 0);
+  assert.equal(rec.leadTimeDays, 0);
+  assert.equal(rec.packSize, 2);
+  assert.equal(rec.recommendedQty, 10);
+});
+
+runTest('Phase 4 (6): Deactivated supplier and deactivated mapping are excluded from summary, resolution, and reorder', () => {
+  const shopId = 'shop_ph4_deact';
+  const inactiveSup: Supplier = {
+    supplierId: 'sup_inact',
+    shopId,
+    supplierName: 'Deactivated Agency',
+    phone: '9000',
+    isActive: false,
+    createdAt: '2026-11-01T00:00:00.000Z',
+    updatedAt: '2026-11-01T00:00:00.000Z'
+  };
+  const activeSup: Supplier = {
+    supplierId: 'sup_act',
+    shopId,
+    supplierName: 'Active Agency',
+    phone: '9111',
+    isActive: true,
+    createdAt: '2026-11-01T00:00:00.000Z',
+    updatedAt: '2026-11-01T00:00:00.000Z'
+  };
+  const prod = makeProduct({ id: 'p_deact', shopId, name: 'Besan 1kg', sku: 'BES-1', reorderLevel: 10, purchasePrice: 80 });
+  const stock: Stock = {
+    id: getCanonicalStockDocId(shopId, 'p_deact'),
+    shopId,
+    productId: 'p_deact',
+    projectId: MAIN_WAREHOUSE_PROJECT_ID,
+    physicalStock: 2,
+    reservedStock: 0,
+    availableStock: 2,
+    lastUpdated: '2026-12-01T00:00:00.000Z'
+  } as any;
+
+  const mappings: SupplierProductMapping[] = [
+    {
+      mappingId: 'm_inact_sup',
+      shopId,
+      supplierId: 'sup_inact',
+      productId: 'p_deact',
+      purchasePrice: 70,
+      packSize: 1,
+      minimumOrderQuantity: 5,
+      leadTimeDays: 2,
+      isPreferred: true,
+      isActive: true,
+      createdAt: '2026-11-01T00:00:00.000Z',
+      updatedAt: '2026-11-01T00:00:00.000Z'
+    },
+    {
+      mappingId: 'm_deact_map',
+      shopId,
+      supplierId: 'sup_act',
+      productId: 'p_deact',
+      purchasePrice: 75,
+      packSize: 1,
+      minimumOrderQuantity: 5,
+      leadTimeDays: 2,
+      isPreferred: true,
+      isActive: false,
+      createdAt: '2026-11-01T00:00:00.000Z',
+      updatedAt: '2026-11-01T00:00:00.000Z'
+    }
+  ];
+
+  const inactiveSupSummary = getSupplierMappingSummary(inactiveSup, mappings, [prod]);
+  assert.equal(inactiveSupSummary.totalMappedCount, 0);
+
+  const activeSupSummary = getSupplierMappingSummary(activeSup, mappings, [prod]);
+  assert.equal(activeSupSummary.explicitMappings.length, 0);
+  assert.equal(activeSupSummary.inactiveMappings.length, 1);
+
+  const recs = ReorderCalculationEngine.calculateRecommendations(
+    [prod],
+    [stock],
+    [],
+    mappings,
+    [inactiveSup, activeSup],
+    [],
+    15,
+    shopId
+  );
+  assert.equal(recs[0].preferredSupplier, null);
+  assert.equal(recs[0].mappingSource, 'NONE');
+  assert.equal(recs[0].recommendedQty, 8);
+});
+
+runTest('Phase 4 (7 & 8): Supplier-wise PO grouping partitions eligible preferred suppliers and excludes unmapped/inactive/cross-shop with reasons', () => {
+  const shopId = 'shop_ph4_po';
+  const sup1: Supplier = { supplierId: 'sup_1', shopId, supplierName: 'Shree Agency', phone: '9111', isActive: true, createdAt: '2026-11-01T00:00:00.000Z', updatedAt: '2026-11-01T00:00:00.000Z' };
+  const sup2: Supplier = { supplierId: 'sup_2', shopId, supplierName: 'Metro Traders', phone: '9222', isActive: true, createdAt: '2026-11-01T00:00:00.000Z', updatedAt: '2026-11-01T00:00:00.000Z' };
+  const supDead: Supplier = { supplierId: 'sup_dead', shopId, supplierName: 'Closed Agency', phone: '9333', isActive: false, createdAt: '2026-11-01T00:00:00.000Z', updatedAt: '2026-11-01T00:00:00.000Z' };
+
+  const p1 = makeProduct({ id: 'p1', shopId, name: 'Atta 5kg', sku: 'AT-5', reorderLevel: 10, purchasePrice: 200 });
+  const p2 = makeProduct({ id: 'p2', shopId, name: 'Salt 1kg', sku: 'SL-1', reorderLevel: 10, purchasePrice: 20 });
+  const p3 = makeProduct({ id: 'p3', shopId, name: 'Oil 1L', sku: 'OL-1', reorderLevel: 10, purchasePrice: 130 });
+  const pUnmapped = makeProduct({ id: 'p4', shopId, name: 'Unmapped Item', sku: 'UN-1', reorderLevel: 10, purchasePrice: 50 });
+
+  const mappings: SupplierProductMapping[] = [
+    { mappingId: 'm1', shopId, supplierId: 'sup_1', productId: 'p1', purchasePrice: 200, packSize: 1, minimumOrderQuantity: null, leadTimeDays: null, isPreferred: true, isActive: true, createdAt: '2026-11-01T00:00:00.000Z', updatedAt: '2026-11-01T00:00:00.000Z' },
+    { mappingId: 'm2', shopId, supplierId: 'sup_1', productId: 'p2', purchasePrice: 20, packSize: 1, minimumOrderQuantity: null, leadTimeDays: null, isPreferred: true, isActive: true, createdAt: '2026-11-01T00:00:00.000Z', updatedAt: '2026-11-01T00:00:00.000Z' },
+    { mappingId: 'm3', shopId, supplierId: 'sup_2', productId: 'p3', purchasePrice: 130, packSize: 1, minimumOrderQuantity: null, leadTimeDays: null, isPreferred: true, isActive: true, createdAt: '2026-11-01T00:00:00.000Z', updatedAt: '2026-11-01T00:00:00.000Z' }
+  ];
+
+  // Reorder engine keeps unmapped item visible with NEEDS_REORDER while preferredSupplier is null
+  const recs = ReorderCalculationEngine.calculateRecommendations(
+    [p1, p2, p3, pUnmapped],
+    [],
+    [],
+    mappings,
+    [sup1, sup2, supDead],
+    [],
+    15,
+    shopId
+  );
+  const unmappedRec = recs.find(r => r.productId === 'p4')!;
+  assert.equal(unmappedRec.status, 'NEEDS_REORDER');
+  assert.equal(unmappedRec.preferredSupplier, null);
+  assert.match(unmappedRec.explanation, /excluded from PO grouping/i);
+
+  const approvals: ReorderApprovalRecord[] = [
+    { approvalId: 'a1', shopId, productId: 'p1', productName: 'Atta 5kg', supplierId: 'sup_1', supplierName: 'Shree Agency', recommendedQty: 10, purchasePrice: 200, estimatedCost: 2000, status: 'APPROVED', createdAt: '2026-12-01T00:00:00.000Z', createdBy: 'u1' },
+    { approvalId: 'a2', shopId, productId: 'p2', productName: 'Salt 1kg', supplierId: 'sup_1', supplierName: 'Shree Agency', recommendedQty: 10, purchasePrice: 20, estimatedCost: 200, status: 'PENDING_APPROVAL', createdAt: '2026-12-01T00:00:00.000Z', createdBy: 'u1' },
+    { approvalId: 'a3', shopId, productId: 'p3', productName: 'Oil 1L', supplierId: 'sup_2', supplierName: 'Metro Traders', recommendedQty: 10, purchasePrice: 130, estimatedCost: 1300, status: 'APPROVED', createdAt: '2026-12-01T00:00:00.000Z', createdBy: 'u1' },
+    { approvalId: 'a_unmapped', shopId, productId: 'p4', productName: 'Unmapped Item', supplierId: '', supplierName: '', recommendedQty: 10, purchasePrice: 50, estimatedCost: 500, status: 'APPROVED', createdAt: '2026-12-01T00:00:00.000Z', createdBy: 'u1' },
+    { approvalId: 'a_dead', shopId, productId: 'p1', productName: 'Atta 5kg', supplierId: 'sup_dead', supplierName: 'Closed Agency', recommendedQty: 5, purchasePrice: 200, estimatedCost: 1000, status: 'APPROVED', createdAt: '2026-12-01T00:00:00.000Z', createdBy: 'u1' }
+  ];
+
+  const partitioned = partitionApprovalsForSupplierPOs(
+    approvals.map(a => a.approvalId),
+    approvals,
+    { shopId, suppliers: [sup1, sup2, supDead], mappings, products: [p1, p2, p3, pUnmapped] }
+  );
+
+  assert.equal(Object.keys(partitioned.groupedBySupplier).length, 2);
+  assert.equal(partitioned.groupedBySupplier['sup_1'].approvals.length, 2);
+  assert.equal(partitioned.groupedBySupplier['sup_1'].totalEstimatedCost, 2200);
+  assert.equal(partitioned.groupedBySupplier['sup_2'].approvals.length, 1);
+  assert.equal(partitioned.excluded.length, 2);
+  assert.ok(partitioned.excluded.some(e => e.approvalId === 'a_unmapped'));
+  assert.ok(partitioned.excluded.some(e => e.approvalId === 'a_dead'));
+});
+
+runTest('Phase 4 (9): ADS display precision shows small non-zero velocities clearly (>= 2 decimals)', () => {
+  assert.equal(formatAdsDisplay(1 / 30), '0.03');
+  assert.equal(formatAdsDisplay(1 / 90), '0.01');
+  assert.equal(formatAdsDisplay(1 / 300), '0.003');
+  assert.equal(formatAdsDisplay(0), '0.00');
+  assert.equal(formatAdsDisplay(2.5), '2.50');
+
+  const shopId = 'shop_ph4_ads';
+  const prod = makeProduct({ id: 'p_slow', shopId, name: 'Cloves 50g', sku: 'CLV-50', reorderLevel: 10, purchasePrice: 80 });
+  const stock: Stock = {
+    id: getCanonicalStockDocId(shopId, 'p_slow'),
+    shopId,
+    productId: 'p_slow',
+    projectId: MAIN_WAREHOUSE_PROJECT_ID,
+    physicalStock: 3,
+    reservedStock: 0,
+    availableStock: 3,
+    lastUpdated: '2026-12-01T00:00:00.000Z'
+  } as any;
+  const inv: SalesInvoice = {
+    id: 'inv_slow',
+    shopId,
+    invoiceNumber: 'INV-SLOW-1',
+    invoiceDate: '2026-11-20',
+    paymentMode: 'Cash',
+    paymentStatus: 'PAID',
+    invoiceStatus: 'FINALIZED',
+    lineItems: [{
+      productId: 'p_slow',
+      productName: 'Cloves 50g',
+      sku: 'CLV-50',
+      uom: 'Pack',
+      quantity: 1,
+      unitSellingPrice: 100,
+      discountPercent: 0,
+      discountAmount: 0,
+      gstPercent: 0,
+      taxableAmount: 100,
+      taxAmount: 0,
+      lineTotal: 100
+    }],
+    subtotal: 100,
+    totalDiscount: 0,
+    taxableAmount: 100,
+    cgstAmount: 0,
+    sgstAmount: 0,
+    igstAmount: 0,
+    totalTax: 0,
+    additionalCharges: 0,
+    roundOff: 0,
+    grandTotal: 100,
+    amountPaid: 100,
+    balanceDue: 0,
+    createdAt: '2026-11-20T00:00:00.000Z',
+    finalizedAt: '2026-11-20T00:00:00.000Z'
+  };
+
+  const recs = ReorderCalculationEngine.calculateRecommendations(
+    [prod],
+    [stock],
+    [],
+    [],
+    [],
+    [],
+    15,
+    shopId,
+    [],
+    [],
+    { salesInvoices: [inv], observationWindowDays: 30 }
+  );
+
+  assert.equal(formatAdsDisplay(recs[0].ads), '0.03');
+  assert.match(recs[0].explanation, /ADS 0\.03 units\/day/);
 });
 
 console.log('====================================================');

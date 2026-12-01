@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { ProductService } from '@/services/store';
-import { Product } from '@/types';
+import { ProductService, SupplierService, SupplierMappingService } from '@/services/store';
+import { Product, Supplier, SupplierProductMapping } from '@/types';
 import { filterTenantScoped } from '@/utils/inventory';
+import { resolveProductSupplier } from '@/services/reorderEngine';
 import { MDMSelect } from '@/components/MDMSelect';
 import { useMDM } from '@/hooks/useMDM';
 import { Button } from '@/components/ui/button';
@@ -42,6 +43,8 @@ export default function ProductsPage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const [products, setProducts] = useState<Product[]>([]);
+  const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [mappings, setMappings] = useState<SupplierProductMapping[]>([]);
   const [search, setSearch] = useState('');
   const [isAddOpen, setIsAddOpen] = useState(false);
   const [isBulkOpen, setIsBulkOpen] = useState(false);
@@ -99,15 +102,32 @@ export default function ProductsPage() {
   useEffect(() => {
     if (!shopId) {
       setProducts([]);
+      setSuppliers([]);
+      setMappings([]);
       return;
     }
-    return ProductService.subscribe(setProducts, { shopId });
+    const unsubProducts = ProductService.subscribe(setProducts, { shopId });
+    const unsubSuppliers = SupplierService.subscribe(shopId, setSuppliers);
+    const unsubMappings = SupplierMappingService.subscribeForShop(shopId, setMappings);
+    return () => {
+      unsubProducts();
+      unsubSuppliers();
+      unsubMappings();
+    };
   }, [shopId]);
 
   const scopedProducts = useMemo(
     () => filterTenantScoped(products as any[], shopId) as Product[],
     [products, shopId]
   );
+
+  const supplierResolutionByProductId = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof resolveProductSupplier>>();
+    scopedProducts.forEach(p => {
+      map.set(p.id, resolveProductSupplier(p, mappings, suppliers));
+    });
+    return map;
+  }, [scopedProducts, mappings, suppliers]);
 
   const [currentPage, setCurrentPage] = useState(1);
   const itemsPerPage = 8;
@@ -117,11 +137,12 @@ export default function ProductsPage() {
   }, [search]);
 
   const searchStr = (search || '').toLowerCase();
-  const filtered = scopedProducts.filter(p => 
-    (p.name || '').toLowerCase().includes(searchStr) || 
+  const filtered = scopedProducts.filter(p =>
+    (p.name || '').toLowerCase().includes(searchStr) ||
+    (p.sku || '').toLowerCase().includes(searchStr) ||
+    (p.barcode || '').toLowerCase().includes(searchStr) ||
     (p.size && (p.size || '').toLowerCase().includes(searchStr)) ||
-    (p.category || '').toLowerCase().includes(searchStr) ||
-    false
+    (p.category || '').toLowerCase().includes(searchStr)
   );
 
   const totalPages = Math.ceil(filtered.length / itemsPerPage);
@@ -212,7 +233,14 @@ export default function ProductsPage() {
   };
 
   if (viewingProduct) {
-    return <ProductDetails product={viewingProduct} onBack={handleBackToCatalog} />;
+    return (
+      <ProductDetails
+        product={viewingProduct}
+        onBack={handleBackToCatalog}
+        suppliers={suppliers}
+        mappings={mappings}
+      />
+    );
   }
 
   return (
@@ -456,7 +484,7 @@ export default function ProductsPage() {
             <div className="relative w-full sm:w-72">
               <Search className="absolute left-3 top-3.5 h-4 w-4 text-slate-400" />
               <Input 
-                placeholder="Filter by name..." 
+                placeholder="Filter by name, SKU, barcode..." 
                 className="pl-9 h-12 rounded-2xl bg-slate-50/50 border-slate-100"
                 value={search}
                 onChange={e => setSearch(e.target.value)}
@@ -476,6 +504,7 @@ export default function ProductsPage() {
                 <TableHead className="font-bold text-slate-900">SUB-CATEGORY</TableHead>
                 <TableHead className="font-bold text-slate-900">UOM</TableHead>
                 <TableHead className="font-bold text-slate-900">SIZE</TableHead>
+                <TableHead className="font-bold text-slate-900">PREFERRED SUPPLIER</TableHead>
                 <TableHead className="font-bold text-slate-900 text-right">STANDARD PRICE</TableHead>
                 <TableHead className="font-bold text-slate-900 text-right">MIN STOCK</TableHead>
                 <TableHead className="font-bold text-slate-900 text-center">STATUS</TableHead>
@@ -483,7 +512,9 @@ export default function ProductsPage() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {paginatedProducts.map((product) => (
+              {paginatedProducts.map((product) => {
+                const resolvedSupplier = supplierResolutionByProductId.get(product.id);
+                return (
                 <TableRow key={product.id} className="border-slate-50 hover:bg-slate-50/50 transition-colors group whitespace-nowrap">
                   <TableCell className="font-bold text-slate-900 cursor-pointer hover:text-primary transition-colors" onClick={() => navigate(`/products?productId=${product.id}`)}>
                      {product.name}
@@ -496,6 +527,19 @@ export default function ProductsPage() {
                   </TableCell>
                   <TableCell className="font-mono text-xs text-slate-500 uppercase">{product.uom}</TableCell>
                   <TableCell className="text-slate-500 font-medium text-xs">{product.size || '—'}</TableCell>
+                  <TableCell className="text-xs">
+                    {resolvedSupplier?.preferredSupplier ? (
+                      <span className="font-bold text-teal-800">{resolvedSupplier.preferredSupplier.supplierName}</span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => navigate('/vendors')}
+                        className="text-amber-700 hover:underline font-semibold"
+                      >
+                        No Preferred Supplier
+                      </button>
+                    )}
+                  </TableCell>
                   <TableCell className="text-right font-black text-slate-900">
                     ₹{(product.unitPrice ?? 0).toLocaleString()}
                   </TableCell>
@@ -521,10 +565,11 @@ export default function ProductsPage() {
                     </div>
                   </TableCell>
                 </TableRow>
-              ))}
+                );
+              })}
               {filtered.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={9} className="h-32 text-center text-slate-400 italic font-medium">
+                  <TableCell colSpan={10} className="h-32 text-center text-slate-400 italic font-medium">
                     No products found in catalog.
                   </TableCell>
                 </TableRow>
@@ -534,7 +579,9 @@ export default function ProductsPage() {
           </div>
           {/* Mobile View */}
           <div className="md:hidden flex flex-col p-4 gap-4 bg-slate-50">
-            {paginatedProducts.map((product) => (
+            {paginatedProducts.map((product) => {
+              const resolvedSupplier = supplierResolutionByProductId.get(product.id);
+              return (
               <div key={product.id} className="bg-white border text-sm border-slate-100 p-4 flex flex-col gap-3 rounded-2xl shadow-sm cursor-pointer" onClick={() => navigate(`/products?productId=${product.id}`)}>
                 <div className="flex justify-between items-start">
                   <div>
@@ -555,6 +602,12 @@ export default function ProductsPage() {
                       <span className="font-mono text-xs text-slate-900 font-bold">₹{product.unitPrice}</span>
                     </div>
                   </div>
+                  <div className="flex flex-col gap-0.5 col-span-2 pt-1 border-t border-slate-200/60">
+                    <span className="text-[10px] uppercase text-slate-400 font-bold tracking-widest">Preferred Supplier</span>
+                    <span className={`text-xs font-bold ${resolvedSupplier?.preferredSupplier ? 'text-teal-800' : 'text-amber-700'}`}>
+                      {resolvedSupplier?.preferredSupplier?.supplierName || 'No Preferred Supplier'}
+                    </span>
+                  </div>
                 </div>
 
                 <div className="flex justify-end gap-2 mt-2">
@@ -569,7 +622,8 @@ export default function ProductsPage() {
                   </Button>
                 </div>
               </div>
-            ))}
+              );
+            })}
             {filtered.length === 0 && (
               <div className="h-32 flex items-center justify-center text-slate-400 italic">No products found in catalog.</div>
             )}

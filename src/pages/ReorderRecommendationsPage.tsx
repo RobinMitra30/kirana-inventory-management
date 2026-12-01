@@ -1,8 +1,14 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useAuth } from '@/lib/auth-context';
-import { ProductService, InventoryService, SalesImportService, SupplierService, SupplierMappingService, POService, ReorderApprovalService, MovementService, GRNService } from '@/services/store';
-import { Product, Stock, SalesRecord, SupplierProductMapping, Supplier, PurchaseOrder, ReorderApprovalRecord, ShopRole, UserRole, StockMovement, GRN } from '@/types';
-import { ReorderCalculationEngine, ReorderRecommendation } from '@/services/reorderEngine';
+import { ProductService, InventoryService, SalesImportService, SalesBillingService, SupplierService, SupplierMappingService, POService, ReorderApprovalService, MovementService, GRNService } from '@/services/store';
+import { Product, Stock, SalesRecord, SalesInvoice, SalesReturn, SupplierProductMapping, Supplier, PurchaseOrder, ReorderApprovalRecord, ShopRole, UserRole, StockMovement, GRN } from '@/types';
+import {
+  ReorderCalculationEngine,
+  ReorderRecommendation,
+  formatAdsDisplay,
+  partitionApprovalsForSupplierPOs,
+  isAuthorizedMappingManager
+} from '@/services/reorderEngine';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
@@ -41,17 +47,20 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useNavigate } from 'react-router-dom';
+import { SupplierIntelligenceModal } from '@/components/SupplierIntelligenceModal';
 
 export default function ReorderRecommendationsPage() {
-  const { profile } = useAuth();
-  const shopId = profile?.shopId || '';
+  const { profile, shop } = useAuth();
+  const shopId = profile?.shopId || shop?.shopId || (shop as any)?.id || '';
   const navigate = useNavigate();
 
-  const isManagerOrOwner = profile?.role === ShopRole.OWNER || profile?.role === ShopRole.MANAGER || profile?.role === UserRole.ADMIN || profile?.role === UserRole.OWNER;
+  const isManagerOrOwner = isAuthorizedMappingManager(profile, shopId);
 
   const [products, setProducts] = useState<Product[]>([]);
   const [stocks, setStocks] = useState<Stock[]>([]);
   const [salesRecords, setSalesRecords] = useState<SalesRecord[]>([]);
+  const [salesInvoices, setSalesInvoices] = useState<SalesInvoice[]>([]);
+  const [salesReturns, setSalesReturns] = useState<SalesReturn[]>([]);
   const [mappings, setMappings] = useState<SupplierProductMapping[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrder[]>([]);
@@ -60,6 +69,7 @@ export default function ReorderRecommendationsPage() {
   const [approvalRecords, setApprovalRecords] = useState<ReorderApprovalRecord[]>([]);
 
   const [targetDays, setTargetDays] = useState(15);
+  const [salesWindow, setSalesWindow] = useState<'ALL' | '30D' | '60D' | '90D'>('ALL');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   
@@ -79,16 +89,22 @@ export default function ReorderRecommendationsPage() {
   } | null>(null);
   const [messageLang, setMessageLang] = useState<'english' | 'hinglish'>('english');
 
+  // Supplier Intelligence Modal State
+  const [isIntelligenceOpen, setIsIntelligenceOpen] = useState(false);
+  const [intelligenceProduct, setIntelligenceProduct] = useState<Product | null>(null);
+
   useEffect(() => {
     if (!shopId) return;
-    const unsubProducts = ProductService.subscribe(setProducts);
-    const unsubStocks = InventoryService.subscribe(setStocks);
-    const unsubMovements = MovementService.subscribe(setMovements);
-    const unsubGrns = GRNService.subscribe(setGrns);
+    const unsubProducts = ProductService.subscribe(setProducts, { shopId });
+    const unsubStocks = InventoryService.subscribe(setStocks, { shopId });
+    const unsubMovements = MovementService.subscribe(setMovements, { shopId });
+    const unsubGrns = GRNService.subscribe(setGrns, { shopId });
     const unsubSales = SalesImportService.subscribeSalesRecords(shopId, setSalesRecords);
+    const unsubInvoices = SalesBillingService.subscribeInvoices(shopId, setSalesInvoices);
+    const unsubReturns = SalesBillingService.subscribeReturns(shopId, setSalesReturns);
     const unsubMappings = SupplierMappingService.subscribeForShop(shopId, setMappings);
     const unsubSuppliers = SupplierService.subscribe(shopId, setSuppliers);
-    const unsubPOs = POService.subscribe(setPurchaseOrders);
+    const unsubPOs = POService.subscribe(setPurchaseOrders, { shopId });
     const unsubApprovals = ReorderApprovalService.subscribe(shopId, setApprovalRecords);
 
     return () => {
@@ -97,12 +113,27 @@ export default function ReorderRecommendationsPage() {
       unsubMovements();
       unsubGrns();
       unsubSales();
+      unsubInvoices();
+      unsubReturns();
       unsubMappings();
       unsubSuppliers();
       unsubPOs();
       unsubApprovals();
     };
   }, [shopId]);
+
+  const salesDateRange = useMemo(() => {
+    if (salesWindow === 'ALL') return {};
+    const days = salesWindow === '30D' ? 30 : salesWindow === '60D' ? 60 : 90;
+    const now = new Date();
+    const start = new Date(now);
+    start.setDate(start.getDate() - (days - 1));
+    return {
+      startDate: start.toISOString().substring(0, 10),
+      endDate: now.toISOString().substring(0, 10),
+      observationWindowDays: days
+    };
+  }, [salesWindow]);
 
   const recommendations = useMemo(() => {
     return ReorderCalculationEngine.calculateRecommendations(
@@ -115,9 +146,14 @@ export default function ReorderRecommendationsPage() {
       targetDays,
       shopId,
       movements,
-      grns
+      grns,
+      {
+        salesInvoices,
+        salesReturns,
+        ...salesDateRange
+      }
     );
-  }, [products, stocks, salesRecords, mappings, suppliers, purchaseOrders, targetDays, shopId, movements, grns]);
+  }, [products, stocks, salesRecords, salesInvoices, salesReturns, salesDateRange, mappings, suppliers, purchaseOrders, targetDays, shopId, movements, grns]);
 
   // Map recommendation to existing approval record if any
   const recommendationsWithApproval = useMemo(() => {
@@ -144,14 +180,34 @@ export default function ReorderRecommendationsPage() {
   }, [recommendationsWithApproval, search, statusFilter]);
 
   const summary = useMemo(() => {
+    const needsReorderItems = recommendationsWithApproval.filter(r => r.status === 'NEEDS_REORDER');
+    const unmappedNeedingReorder = needsReorderItems.filter(r => !r.preferredSupplier);
     return {
-      needsReorder: recommendationsWithApproval.filter(r => r.status === 'NEEDS_REORDER').length,
+      needsReorder: needsReorderItems.length,
+      unmappedNeedingReorder: unmappedNeedingReorder.length,
       pendingApproval: approvalRecords.filter(r => r.status === 'PENDING_APPROVAL').length,
       approved: approvalRecords.filter(r => r.status === 'APPROVED').length,
       orderCreated: approvalRecords.filter(r => r.status === 'ORDER_CREATED').length,
       totalEstimatedCost: recommendationsWithApproval.reduce((sum, r) => sum + r.estimatedCost, 0)
     };
   }, [recommendationsWithApproval, approvalRecords]);
+
+  const poPreview = useMemo(() => {
+    if (selectedIds.length === 0) {
+      return { groupedBySupplier: {}, excluded: [] as Array<{ approvalId: string; productId: string; productName: string; reason: string }> };
+    }
+    return partitionApprovalsForSupplierPOs(selectedIds, approvalRecords, {
+      shopId,
+      suppliers,
+      mappings,
+      products
+    });
+  }, [selectedIds, approvalRecords, shopId, suppliers, mappings, products]);
+
+  const previewSupplierGroups = useMemo(
+    () => Object.values(poPreview.groupedBySupplier),
+    [poPreview.groupedBySupplier]
+  );
 
   const handleGenerateApprovalRecord = async (rec: ReorderRecommendation) => {
     if (!isManagerOrOwner) {
@@ -222,25 +278,30 @@ export default function ReorderRecommendationsPage() {
 
     setIsProcessing(true);
     try {
-      const createdPOIds = await ReorderApprovalService.approveAndCreatePOs(shopId, selectedIds, approvalRecords, profile);
-      toast.success(`Successfully generated ${createdPOIds.length} supplier Purchase Order(s)!`);
+      const result = await ReorderApprovalService.approveAndCreatePOsDetailed(shopId, selectedIds, approvalRecords, profile);
+      toast.success(`Successfully generated ${result.poIds.length} draft supplier Purchase Order(s)!`);
+      if (result.excluded && result.excluded.length > 0) {
+        toast.warning(
+          `${result.excluded.length} item(s) excluded from PO creation: ${result.excluded
+            .slice(0, 2)
+            .map(ex => `${ex.productName} (${ex.reason})`)
+            .join('; ')}`
+        );
+      }
       setSelectedIds([]);
 
-      // Find created POs to offer WhatsApp / Message draft
-      const latestPO = purchaseOrders.find(po => po.id === createdPOIds[0]);
-      if (latestPO) {
-        const sup = suppliers.find(s => s.supplierId === latestPO.vendorId);
-        if (sup) {
-          setMessageDraftModal({
-            supplierName: sup.supplierName,
-            phone: sup.phone,
-            poNumber: latestPO.poNumber,
-            items: latestPO.items.map(i => ({ name: i.productName || 'Item', qty: i.quantityOrdered }))
-          });
-        }
+      const firstPO = result.createdPOs[0];
+      if (firstPO) {
+        const sup = suppliers.find(s => s.supplierId === firstPO.supplierId);
+        setMessageDraftModal({
+          supplierName: sup?.supplierName || firstPO.supplierName,
+          phone: sup?.phone || '',
+          poNumber: firstPO.poNumber,
+          items: firstPO.items
+        });
+      } else {
+        navigate('/orders');
       }
-
-      navigate('/orders');
     } catch (err: any) {
       toast.error(err.message || 'Failed to create purchase orders.');
     } finally {
@@ -294,15 +355,78 @@ export default function ReorderRecommendationsPage() {
 
         <div className="flex items-center gap-3">
           <Button
-            disabled={selectedIds.length === 0 || isProcessing}
+            variant="outline"
+            onClick={() => {
+              setIntelligenceProduct(null);
+              setIsIntelligenceOpen(true);
+            }}
+            className="border-teal-200 text-teal-800 hover:bg-teal-50 font-bold rounded-2xl h-11 px-4 gap-2 shadow-sm"
+          >
+            <Sparkles className="w-4 h-4 text-teal-600" />
+            Live Supplier Intelligence
+          </Button>
+
+          <Button
+            disabled={selectedIds.length === 0 || previewSupplierGroups.length === 0 || isProcessing || !isManagerOrOwner}
             onClick={handleBatchApproveAndCreatePOs}
             className="bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-2xl h-11 px-6 shadow-lg shadow-teal-600/25 gap-2"
           >
             <ShoppingCart className="w-4 h-4" />
-            Create Supplier POs ({selectedIds.length})
+            Create Supplier POs ({previewSupplierGroups.length > 0 ? `${previewSupplierGroups.length} PO${previewSupplierGroups.length > 1 ? 's' : ''}` : selectedIds.length})
           </Button>
         </div>
       </div>
+
+      {/* Unmapped Preferred Supplier Notice */}
+      {summary.unmappedNeedingReorder > 0 && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-amber-50 border border-amber-200 text-amber-950 px-5 py-3.5 rounded-2xl">
+          <div className="flex items-start gap-2.5 text-xs font-semibold">
+            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <span>
+              <strong>{summary.unmappedNeedingReorder}</strong> product(s) needing reorder do not have an active preferred supplier.
+              They remain visible below for replenishment review, but are excluded from automatic supplier PO grouping until mapped.
+            </span>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => navigate('/vendors')}
+            className="bg-white border-amber-300 text-amber-900 hover:bg-amber-100 font-bold text-xs rounded-xl h-8 shrink-0"
+          >
+            Map Preferred Suppliers
+          </Button>
+        </div>
+      )}
+
+      {/* Supplier-Wise PO Grouping Preview */}
+      {selectedIds.length > 0 && (
+        <div className="bg-teal-50/80 border border-teal-200 rounded-2xl p-4 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-extrabold text-teal-950 flex items-center gap-1.5">
+              <Truck className="w-4 h-4 text-teal-700" />
+              Supplier PO Grouping Preview ({previewSupplierGroups.length} Draft PO{previewSupplierGroups.length === 1 ? '' : 's'})
+            </p>
+            <span className="text-[11px] font-semibold text-teal-800">
+              Draft POs require explicit approval before receipt (GRN)
+            </span>
+          </div>
+          {previewSupplierGroups.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {previewSupplierGroups.map(group => (
+                <Badge key={group.supplierId} className="bg-white text-teal-900 border border-teal-200 font-bold text-xs py-1 px-3">
+                  {group.supplierName}: {group.approvals.length} item(s) • ₹{group.totalEstimatedCost.toFixed(0)}
+                </Badge>
+              ))}
+            </div>
+          )}
+          {poPreview.excluded.length > 0 && (
+            <div className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+              <strong>Excluded ({poPreview.excluded.length}):</strong>{' '}
+              {poPreview.excluded.map(ex => `${ex.productName} — ${ex.reason}`).join(' | ')}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -328,23 +452,38 @@ export default function ReorderRecommendationsPage() {
       </div>
 
       {/* Filters & Search */}
-      <div className="flex flex-col sm:flex-row gap-4 items-center justify-between bg-white/50 backdrop-blur-md p-4 rounded-2xl border border-white/80">
-        <div className="relative w-full sm:w-96">
-          <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-          <Input
-            placeholder="Search products by name or SKU..."
-            value={search}
-            onChange={e => setSearch(e.target.value)}
-            className="pl-10 h-11 bg-white/90 border-white/60 rounded-xl shadow-sm text-slate-900 font-semibold"
-          />
+      <div className="flex flex-col lg:flex-row gap-4 items-center justify-between bg-white/50 backdrop-blur-md p-4 rounded-2xl border border-white/80">
+        <div className="flex flex-col sm:flex-row gap-3 w-full lg:w-auto items-center">
+          <div className="relative w-full sm:w-80">
+            <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+            <Input
+              placeholder="Search products by name or SKU..."
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+              className="pl-10 h-11 bg-white/90 border-white/60 rounded-xl shadow-sm text-slate-900 font-semibold"
+            />
+          </div>
+
+          <select
+            aria-label="Sales velocity window"
+            value={salesWindow}
+            onChange={e => setSalesWindow(e.target.value as 'ALL' | '30D' | '60D' | '90D')}
+            className="h-11 px-3 rounded-xl bg-white/90 border border-white/60 shadow-sm text-xs font-bold text-slate-700"
+          >
+            <option value="ALL">Sales Window: All Time</option>
+            <option value="30D">Sales Window: Last 30 Days</option>
+            <option value="60D">Sales Window: Last 60 Days</option>
+            <option value="90D">Sales Window: Last 90 Days</option>
+          </select>
         </div>
 
-        <div className="flex items-center gap-2 w-full sm:w-auto overflow-x-auto pb-2 sm:pb-0">
+        <div className="flex items-center gap-2 w-full lg:w-auto overflow-x-auto pb-2 lg:pb-0">
           {[
-            { label: 'All', value: 'ALL' },
-            { label: 'Needs Reorder', value: 'NEEDS_REORDER' },
-            { label: 'At Risk', value: 'AT_RISK' },
-            { label: 'Sufficient', value: 'SUFFICIENT_STOCK' }
+            { label: `All (${recommendationsWithApproval.length})`, value: 'ALL' },
+            { label: `Needs Reorder (${recommendationsWithApproval.filter(r => r.status === 'NEEDS_REORDER').length})`, value: 'NEEDS_REORDER' },
+            { label: `At Risk (${recommendationsWithApproval.filter(r => r.status === 'AT_RISK').length})`, value: 'AT_RISK' },
+            { label: `Sufficient (${recommendationsWithApproval.filter(r => r.status === 'SUFFICIENT_STOCK').length})`, value: 'SUFFICIENT_STOCK' },
+            { label: `No Sales Data (${recommendationsWithApproval.filter(r => r.status === 'INSUFFICIENT_SALES_DATA').length})`, value: 'INSUFFICIENT_SALES_DATA' }
           ].map(tab => (
             <button
               key={tab.value}
@@ -371,8 +510,10 @@ export default function ReorderRecommendationsPage() {
                   type="checkbox"
                   onChange={e => {
                     if (e.target.checked) {
-                      const approvedIds = approvalRecords.filter(a => a.status === 'APPROVED').map(a => a.approvalId);
-                      setSelectedIds(approvedIds);
+                      const selectableIds = approvalRecords
+                        .filter(a => a.status === 'APPROVED' || (isManagerOrOwner && a.status === 'PENDING_APPROVAL'))
+                        .map(a => a.approvalId);
+                      setSelectedIds(selectableIds);
                     } else {
                       setSelectedIds([]);
                     }
@@ -398,12 +539,14 @@ export default function ReorderRecommendationsPage() {
             ) : (
               filteredRecommendations.map(rec => {
                 const approval = rec.approvalRecord;
-                const isSelectableForPO = approval?.status === 'APPROVED';
+                const isSelectableForPO =
+                  approval?.status === 'APPROVED' ||
+                  (isManagerOrOwner && approval?.status === 'PENDING_APPROVAL');
 
                 return (
                   <TableRow key={rec.productId} className="hover:bg-slate-50/50">
                     <TableCell className="text-center">
-                      {isSelectableForPO && (
+                      {isSelectableForPO && approval && (
                         <input 
                           type="checkbox"
                           checked={selectedIds.includes(approval.approvalId)}
@@ -421,25 +564,96 @@ export default function ReorderRecommendationsPage() {
                     <TableCell>
                       <div>
                         <p className="font-bold text-slate-900 text-xs">{rec.productName}</p>
-                        <p className="text-[11px] font-mono text-slate-500">SKU: {rec.sku || 'N/A'}</p>
+                        <p className="text-[11px] font-mono text-slate-500">
+                          SKU: {rec.sku || 'N/A'} • Reorder Lvl: {rec.reorderThreshold}
+                        </p>
+                        <p className="text-[10px] font-semibold text-slate-500 mt-0.5">
+                          Pack: {rec.packSize} • MOQ: {rec.moqConfigured ? rec.moq : 'Not set'} • Lead:{' '}
+                          {rec.leadTimeConfigured ? `${rec.leadTimeDays}d` : 'Not set'}
+                        </p>
+                        {rec.status === 'NEEDS_REORDER' && (
+                          <Badge className="mt-1 bg-red-50 text-red-700 border border-red-200 text-[10px] font-bold">Needs Reorder</Badge>
+                        )}
+                        {rec.status === 'AT_RISK' && (
+                          <Badge className="mt-1 bg-amber-50 text-amber-700 border border-amber-200 text-[10px] font-bold">At Risk</Badge>
+                        )}
+                        {rec.status === 'SUFFICIENT_STOCK' && (
+                          <Badge className="mt-1 bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold">Sufficient Stock</Badge>
+                        )}
+                        {rec.status === 'INSUFFICIENT_SALES_DATA' && (
+                          <Badge className="mt-1 bg-slate-100 text-slate-600 border border-slate-200 text-[10px] font-bold">No Sales History</Badge>
+                        )}
                       </div>
                     </TableCell>
                     <TableCell className="font-mono text-xs text-slate-700">
                       <span className="font-bold">{rec.currentStock} in stock</span>
-                      <span className="text-[10px] text-teal-600 block">ADS: {rec.ads.toFixed(1)}/day</span>
+                      {rec.incomingStock > 0 && (
+                        <span className="text-[10px] text-indigo-600 block">+{rec.incomingStock} incoming</span>
+                      )}
+                      <span className="text-[10px] text-teal-600 block">
+                        ADS: {formatAdsDisplay(rec.ads)}/day{' '}
+                        {rec.hasSalesHistory
+                          ? `(${rec.totalSold} sold / ${rec.observationWindowDays}d window)`
+                          : '(No sales history)'}
+                      </span>
                     </TableCell>
                     <TableCell className="font-mono font-bold text-emerald-700 text-xs">
                       {rec.recommendedQty > 0 ? `${rec.recommendedQty} units` : '-'}
-                      <span className="text-[10px] text-slate-500 block font-normal">₹{rec.estimatedCost.toFixed(0)}</span>
+                      <span className="text-[10px] text-slate-500 block font-normal">
+                        {rec.recommendedQty > 0
+                          ? rec.purchaseCostConfigured
+                            ? `Est. ₹${rec.estimatedCost.toFixed(0)} (@ ₹${rec.purchasePrice.toFixed(2)})`
+                            : `Cost Missing (Target ${rec.targetStock})`
+                          : rec.status === 'INSUFFICIENT_SALES_DATA'
+                            ? `Insufficient sales data (Lvl ${rec.reorderThreshold})`
+                            : `Target ${rec.targetStock}`}
+                      </span>
                     </TableCell>
                     <TableCell>
                       {rec.preferredSupplier ? (
                         <div>
                           <p className="text-xs font-bold text-slate-900">{rec.preferredSupplier.supplierName}</p>
-                          <p className="text-[10px] text-slate-500">{rec.preferredSupplier.phone}</p>
+                          <p className="text-[10px] text-slate-500">
+                            {rec.preferredSupplier.phone || ''}
+                            {rec.supplierProductCode ? ` • Code: ${rec.supplierProductCode}` : ''}
+                          </p>
+                          <p className="text-[10px] text-slate-500">
+                            {rec.mappingSource === 'CATALOG_MATCH'
+                              ? 'Catalog match'
+                              : `${rec.mappedSupplierCount} active supplier${rec.mappedSupplierCount === 1 ? '' : 's'}`}
+                            {!rec.purchaseCostConfigured ? ' • Purchase cost missing' : ''}
+                          </p>
                         </div>
                       ) : (
-                        <span className="text-xs text-amber-600 font-semibold">No Preferred Supplier</span>
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => navigate('/vendors')}
+                              className="text-xs text-amber-700 hover:underline font-semibold"
+                            >
+                              No Preferred Supplier
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const prod = products.find(p => p.id === rec.productId);
+                                setIntelligenceProduct(prod || ({ id: rec.productId, name: rec.productName, uom: rec.uom } as any));
+                                setIsIntelligenceOpen(true);
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-teal-50 hover:bg-teal-100 text-teal-800 text-[10px] font-bold border border-teal-200 transition-colors"
+                              title="Research live suppliers with Olostep"
+                            >
+                              <Sparkles className="w-3 h-3 text-teal-600" />
+                              Find Suppliers
+                            </button>
+                          </div>
+                          <p className="text-[10px] text-slate-500">
+                            {rec.mappedSupplierCount > 0
+                              ? `${rec.mappedSupplierCount} mapped (none marked preferred) • Excluded from PO`
+                              : 'Excluded from automatic PO grouping'}
+                          </p>
+                        </div>
                       )}
                     </TableCell>
                     <TableCell>
@@ -569,7 +783,7 @@ export default function ReorderRecommendationsPage() {
                 {messageDraftText}
               </div>
 
-              <div className="pt-2 flex items-center justify-between gap-3">
+              <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
                 <Button
                   onClick={handleCopyMessage}
                   variant="outline"
@@ -583,11 +797,28 @@ export default function ReorderRecommendationsPage() {
                 >
                   <ExternalLink className="w-4 h-4" /> Open WhatsApp
                 </Button>
+                <Button
+                  onClick={() => {
+                    setMessageDraftModal(null);
+                    navigate('/orders');
+                  }}
+                  variant="secondary"
+                  className="rounded-xl h-11 font-bold gap-2 w-full"
+                >
+                  <ArrowRight className="w-4 h-4" /> View Purchase Orders
+                </Button>
               </div>
             </div>
           </DialogContent>
         </Dialog>
       )}
+
+      {/* Live Supplier Intelligence Modal (Olostep-Powered) */}
+      <SupplierIntelligenceModal
+        open={isIntelligenceOpen}
+        onOpenChange={setIsIntelligenceOpen}
+        preselectedProduct={intelligenceProduct}
+      />
     </div>
   );
 }
