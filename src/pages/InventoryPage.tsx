@@ -45,7 +45,7 @@ import { calculateStockForProduct, filterTenantScoped, resolveAuthoritativeStock
 import { formatDateIndian } from "@/utils/dateFormatter";
 
 export default function InventoryPage() {
-  const { profile, user, shop } = useAuth();
+  const { profile, user, shop, loading: authLoading } = useAuth();
   const shopId = profile?.shopId || shop?.shopId || '';
   const [stocks, setStocks] = useState<Stock[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
@@ -83,18 +83,35 @@ export default function InventoryPage() {
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   useEffect(() => {
-    const unsubStock = InventoryService.subscribe(setStocks);
-    const unsubProduct = ProductService.subscribe(setProducts);
+    if (authLoading || !shopId) {
+      if (!authLoading && !shopId) {
+        setStocks([]);
+        setProducts([]);
+        setProjects([]);
+        setMovements([]);
+        setPos([]);
+        setGrns([]);
+        setReservations([]);
+      }
+      return;
+    }
+
+    let isActive = true;
+    const unsubStock = InventoryService.subscribe((items) => { if (isActive) setStocks(items); }, { shopId });
+    const unsubProduct = ProductService.subscribe((items) => { if (isActive) setProducts(items); }, { shopId });
     const unsubProject = ProjectService.subscribeRoleAware(profile, (data) => {
-      setProjects(data);
-      setProjectsLoaded(true);
+      if (isActive) {
+        setProjects(data);
+        setProjectsLoaded(true);
+      }
     });
-    const unsubMovements = MovementService.subscribe(setMovements);
-    const unsubPos = POService.subscribe(setPos);
-    const unsubGrns = GRNService.subscribe(setGrns);
+    const unsubMovements = MovementService.subscribe((items) => { if (isActive) setMovements(items); }, { shopId });
+    const unsubPos = POService.subscribe((items) => { if (isActive) setPos(items); }, { shopId });
+    const unsubGrns = GRNService.subscribe((items) => { if (isActive) setGrns(items); }, { shopId });
     setReservations([]);
 
     return () => { 
+      isActive = false;
       unsubStock(); 
       unsubProduct(); 
       unsubProject(); 
@@ -102,7 +119,7 @@ export default function InventoryPage() {
       unsubPos();
       unsubGrns();
     };
-  }, []);
+  }, [authLoading, shopId, profile]);
 
   const getProductDisplayName = (productId?: string | null, product?: Product): string => {
     if (product?.name) return product.name;

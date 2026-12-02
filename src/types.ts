@@ -201,6 +201,7 @@ export interface KPIBreakdown {
 
 export interface Product {
   id: string;
+  shopId?: string;
   sku: string;
   name: string;
   brand?: string;
@@ -220,6 +221,10 @@ export interface Product {
   supplierId?: string;
   preferredSupplierId?: string;
   status?: string;
+  isActive?: boolean;
+  isDeleted?: boolean;
+  createdAt?: string;
+  updatedAt?: string;
   barcode?: string;
   hsnCode?: string;
   materialType?: string;
@@ -706,25 +711,67 @@ export interface ReturnToStore {
   createdAt: string;
 }
 
-export interface ReturnToVendor {
-  id: string;
-  rtvNumber: string;
-  vendorId: string;
-  vendorName: string;
+export type PurchaseReturnReasonCategory =
+  | 'Damaged Goods'
+  | 'Expired Products'
+  | 'Wrong Product Received'
+  | 'Excess Quantity'
+  | 'Quality Issue'
+  | 'Other';
+
+export interface PurchaseReturnLineItem {
   productId: string;
   productName: string;
+  sku?: string;
+  uom?: string;
+  receivedQty: number;
+  previouslyReturnedQty: number;
+  availableReturnQty: number;
+  returnQty: number;
+  purchasePrice: number;
+  lineTotal: number;
+}
+
+export interface ReturnToVendor {
+  id: string;
+  shopId?: string;
+  rtvNumber: string;
+  returnNumber?: string;
+  vendorId: string;
+  vendorName: string;
+  supplierId?: string;
+  supplierName?: string;
+  productId: string;
+  productName: string;
+  sku?: string;
   size?: string;
   quantity: number;
   projectId: string;
   projectName: string;
   reason: string;
+  reasonCategory?: PurchaseReturnReasonCategory;
+  remarks?: string;
   damageStatus: boolean;
+  sourceType?: 'PO' | 'GRN' | 'MANUAL';
+  poId?: string;
+  poNumber?: string;
+  grnId?: string;
+  grnNumber?: string;
   poRef?: string;
   grnRef?: string;
-  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  returnDate?: string;
+  items?: PurchaseReturnLineItem[];
+  totalQuantity?: number;
+  totalReturnValue?: number;
+  status: 'PENDING' | 'APPROVED' | 'COMPLETED' | 'REJECTED';
   approvedBy?: string;
+  approvedByName?: string;
+  createdBy?: string;
+  createdByName?: string;
+  idempotencyKey?: string;
   imageUrls?: string[];
   createdAt: string;
+  completedAt?: string;
 }
 
 export interface ProjectReturn {
@@ -1187,6 +1234,7 @@ export interface RestoreExecutionSummary {
 
 export interface Supplier {
   supplierId: string;
+  docId?: string;
   shopId: string;
   supplierName: string;
   contactPerson?: string;
@@ -1417,25 +1465,42 @@ export interface SalesInvoice {
   notes?: string;
 }
 
+export interface SalesReturnLineItem {
+  productId: string;
+  productName: string;
+  sku?: string;
+  uom?: string;
+  soldQuantity?: number;
+  previouslyReturnedQuantity?: number;
+  availableReturnQuantity?: number;
+  quantity: number;
+  unitPrice: number;
+  refundAmount: number;
+  condition: 'RESELLABLE' | 'DAMAGED' | 'OTHER';
+}
+
 export interface SalesReturn {
   id: string;
   shopId: string;
   returnNumber?: string;
+  sourceType?: 'INVOICE' | 'MANUAL';
   invoiceId: string;
   invoiceNumber: string;
+  customerName?: string;
+  customerMobile?: string;
   returnDate: string;
   reason: string;
+  reasonCategory?: string;
+  remarks?: string;
   condition: 'RESELLABLE' | 'DAMAGED' | 'OTHER';
-  returnedItems: {
-    productId: string;
-    productName: string;
-    quantity: number;
-    unitPrice: number;
-    refundAmount: number;
-    condition: 'RESELLABLE' | 'DAMAGED' | 'OTHER';
-  }[];
+  returnedItems: SalesReturnLineItem[];
   totalRefundAmount: number;
+  status?: 'COMPLETED' | 'APPROVED' | 'PENDING' | 'REJECTED' | 'CANCELLED';
+  refundStatus?: 'REFUNDED' | 'CREDIT_NOTE' | 'ADJUSTED' | 'PENDING';
+  refundMode?: 'Cash' | 'UPI' | 'Card' | 'Bank Transfer' | 'Credit Note' | 'None';
+  idempotencyKey?: string;
   processedBy: string;
+  processedByUid?: string;
   createdAt: string;
 }
 

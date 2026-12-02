@@ -30,7 +30,8 @@ const isProfileIncomplete = (vendor: Vendor) => {
 };
 
 export default function VendorsPage() {
-  const { profile } = useAuth();
+  const { profile, shop, loading: authLoading } = useAuth();
+  const shopId = profile?.shopId || shop?.shopId || '';
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const [pos, setPos] = useState<PurchaseOrder[]>([]);
   const [isCreditReportOpen, setIsCreditReportOpen] = useState(false);
@@ -39,13 +40,20 @@ export default function VendorsPage() {
   const hasCreditReportAccess = profile?.role === UserRole.ADMIN || profile?.role === UserRole.PROJECT_MANAGER || profile?.role === UserRole.PURCHASE_MANAGER;
 
   useEffect(() => {
+    if (authLoading || !shopId) {
+      if (!authLoading && !shopId) {
+        setVendors([]);
+        setPos([]);
+      }
+      return;
+    }
     const unsubVendors = VendorService.subscribe(setVendors);
-    const unsubPOs = POService.subscribe(setPos);
+    const unsubPOs = POService.subscribe(setPos, { shopId });
     return () => {
       unsubVendors();
       unsubPOs();
     };
-  }, []);
+  }, [authLoading, shopId]);
 
   const vendorOutstandings = useMemo(() => {
     return VendorCreditService.calculateAllVendorsOutstanding(pos);

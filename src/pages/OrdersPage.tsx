@@ -50,8 +50,6 @@ import { generatePoPDF, PdfLayout } from '@/utils/poPdfExport';
 import { toast } from 'sonner';
 import { VendorSelector } from '@/components/VendorSelector';
 import { POInvoiceVerificationModal } from '@/components/POInvoiceVerificationModal';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
 import { formatDateIndian } from "@/utils/dateFormatter";
 
 // Helper to optimize and convert uploaded invoice files (PDF or images) to base64 Data URLs
@@ -312,19 +310,36 @@ export default function OrdersPage() {
   const currentShopId = profile?.shopId || shop?.shopId || '';
 
   useEffect(() => {
-    const unsubPo = POService.subscribe(setPos);
+    if (!currentShopId) {
+      setPos([]);
+      setSuppliers([]);
+      setProducts([]);
+      setGoodsReceipts([]);
+      return;
+    }
+
+    let isActive = true;
+    const unsubPo = POService.subscribe((items) => { if (isActive) setPos(items); }, { shopId: currentShopId });
     const unsubProject = ProjectService.subscribeRoleAware(profile, (data) => {
-      setProjects(data);
-      setProjectsLoaded(true);
+      if (isActive) {
+        setProjects(data);
+        setProjectsLoaded(true);
+      }
     });
-    const unsubVendor = VendorService.subscribe(setVendors);
-    const unsubSupplier = currentShopId
-      ? SupplierService.subscribe(currentShopId, setSuppliers)
-      : () => {};
-    const unsubProduct = ProductService.subscribe(setProducts);
-    const unsubReceipts = GoodsReceiptService.subscribe(currentShopId, setGoodsReceipts);
-    return () => { unsubPo(); unsubProject(); unsubVendor(); unsubSupplier(); unsubProduct(); unsubReceipts(); };
-  }, [currentShopId]);
+    const unsubVendor = VendorService.subscribe((items) => { if (isActive) setVendors(items); });
+    const unsubSupplier = SupplierService.subscribe(currentShopId, (items) => { if (isActive) setSuppliers(items); });
+    const unsubProduct = ProductService.subscribe((items) => { if (isActive) setProducts(items); }, { shopId: currentShopId });
+    const unsubReceipts = GoodsReceiptService.subscribe(currentShopId, (items) => { if (isActive) setGoodsReceipts(items); });
+    return () => {
+      isActive = false;
+      unsubPo();
+      unsubProject();
+      unsubVendor();
+      unsubSupplier();
+      unsubProduct();
+      unsubReceipts();
+    };
+  }, [currentShopId, profile]);
 
   const handleReceiveGoodsSubmit = async () => {
     if (!activePo || isReceivingGoods) return;

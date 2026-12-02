@@ -24,7 +24,6 @@ import { SalesInvoice } from '@/types';
 import { useAuth } from '@/lib/auth-context';
 import { toast } from 'sonner';
 import { formatDateIndian } from "@/utils/dateFormatter";
-import { downloadPosInvoicePdf, printPosInvoicePdf } from '@/utils/posInvoicePdf';
 
 export default function SalesHistoryPage() {
   const { profile, shop } = useAuth();
@@ -52,6 +51,7 @@ export default function SalesHistoryPage() {
 
   const downloadPDF = async (inv: SalesInvoice) => {
     try {
+      const { downloadPosInvoicePdf } = await import('@/utils/posInvoicePdf');
       await downloadPosInvoicePdf(inv, shop);
       toast.success("Invoice PDF downloaded successfully");
     } catch (err: any) {
@@ -62,6 +62,7 @@ export default function SalesHistoryPage() {
 
   const printPDF = async (inv: SalesInvoice) => {
     try {
+      const { printPosInvoicePdf } = await import('@/utils/posInvoicePdf');
       await printPosInvoicePdf(inv, shop);
     } catch (err: any) {
       console.error("PDF print error:", err);

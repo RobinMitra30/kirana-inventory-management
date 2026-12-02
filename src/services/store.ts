@@ -45,6 +45,12 @@ import {
   isMappingActive,
   groupReorderApprovalsBySupplier
 } from './reorderEngine';
+import { planProductImportBatches } from '../utils/bulkProductImport';
+import {
+  extractPurchaseReturnLines,
+  getEligiblePurchaseReturnItems,
+  getEligibleSalesReturnItems
+} from '../utils/returns';
 
 export { calculateMovementChange };
 
@@ -78,82 +84,75 @@ function isPermissionDeniedError(err: any): boolean {
   return code.includes('permission-denied') || msg.includes('missing or insufficient permissions') || msg.includes('permission_denied');
 }
 
-function subscribeCollectionWithShopFallback<T extends { id: string }>(
+export function subscribeCollectionWithShopFallback<T extends { id: string }>(
   colName: string,
   mapFilter: (docs: T[]) => T[],
   callback: (items: T[]) => void,
   options?: SubscriptionOptions
 ): () => void {
+  const cleanShopId = options?.shopId?.trim();
+  if (!cleanShopId) {
+    // Strictly wait for an authenticated shopId before starting a subscription.
+    // Return early and remain unsubscribed while shopId is unavailable.
+    // Never attempt an unrestricted root collection listener.
+    callback([]);
+    return () => {};
+  }
+
   let activeUnsub: (() => void) | null = null;
   let disposed = false;
-  let usedFallback = false;
 
-  const startListener = (useShopFilter: boolean) => {
-    if (disposed) return;
-    const q = useShopFilter && options?.shopId
-      ? query(collection(db, colName), where('shopId', '==', options.shopId))
-      : collection(db, colName);
+  const q = query(collection(db, colName), where('shopId', '==', cleanShopId));
 
-    activeUnsub = onSnapshot(
-      q,
-      (snapshot) => {
-        const mapped = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as T));
-        callback(mapFilter(mapped));
-      },
-      (err) => {
-        if (!useShopFilter && !usedFallback && options?.shopId && isPermissionDeniedError(err)) {
-          usedFallback = true;
-          if (activeUnsub) {
-            try { activeUnsub(); } catch {}
-          }
-          startListener(true);
-          return;
-        }
-        if (options?.onError) {
-          options.onError(err instanceof Error ? err : new Error(String(err)));
-        } else {
-          handleFirestoreError(err, OperationType.LIST, colName);
-        }
+  activeUnsub = onSnapshot(
+    q,
+    (snapshot) => {
+      if (disposed) return;
+      const mapped = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as T));
+      callback(mapFilter(mapped));
+    },
+    (err) => {
+      if (disposed) return;
+      if (options?.onError) {
+        options.onError(err instanceof Error ? err : new Error(String(err)));
+      } else {
+        handleFirestoreError(err, OperationType.LIST, colName);
       }
-    );
-  };
-
-  startListener(false);
+    }
+  );
 
   return () => {
     disposed = true;
     if (activeUnsub) {
-      try { activeUnsub(); } catch {}
+      try {
+        activeUnsub();
+      } catch {
+        // ignore listener cleanup error
+      }
     }
   };
 }
 
-async function fetchCollectionWithShopFallback<T extends { id: string }>(
+export async function fetchCollectionWithShopFallback<T extends { id: string }>(
   colName: string,
   shopId?: string,
   productIdsChunk?: string[]
 ): Promise<T[]> {
-  const buildConstraints = (scoped: boolean) => {
-    const constraints: any[] = [];
-    if (scoped && shopId) {
-      constraints.push(where('shopId', '==', shopId));
-    }
-    if (productIdsChunk && productIdsChunk.length > 0) {
-      constraints.push(where('productId', 'in', productIdsChunk));
-    }
-    return constraints;
-  };
+  const cleanShopId = shopId?.trim();
+  if (!cleanShopId) {
+    return [];
+  }
+
+  const constraints: any[] = [where('shopId', '==', cleanShopId)];
+  if (productIdsChunk && productIdsChunk.length > 0) {
+    constraints.push(where('productId', 'in', productIdsChunk));
+  }
 
   try {
-    const constraints = buildConstraints(false);
-    const snap = await getDocs(constraints.length ? query(collection(db, colName), ...constraints) : collection(db, colName));
+    const snap = await getDocs(query(collection(db, colName), ...constraints));
     return snap.docs.map(d => ({ id: d.id, ...d.data() } as T));
   } catch (err) {
-    if (shopId && isPermissionDeniedError(err)) {
-      const scopedConstraints = buildConstraints(true);
-      const snap = await getDocs(query(collection(db, colName), ...scopedConstraints));
-      return snap.docs.map(d => ({ id: d.id, ...d.data() } as T));
-    }
+    handleFirestoreError(err, OperationType.LIST, colName);
     throw err;
   }
 }
@@ -223,11 +222,8 @@ export const ProductService = {
       options
     );
   },
-  subscribeAll: (callback: (products: Product[]) => void) => {
-    return onSnapshot(collection(db, 'products'), (snapshot) => {
-      const all = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Product));
-      callback(all);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'products'));
+  subscribeAll: (callback: (products: Product[]) => void, options?: SubscriptionOptions) => {
+    return ProductService.subscribe(callback, options);
   },
   getProductById: async (id: string): Promise<Product | null> => {
     try {
@@ -241,11 +237,19 @@ export const ProductService = {
     }
   },
   add: async (product: Omit<Product, 'id'>) => {
+    const cleanShopId = String(product.shopId || '').trim();
+    if (!cleanShopId) {
+      throw new Error('Shop ID is required to add a product.');
+    }
     try {
+      const now = new Date().toISOString();
       const docRef = await addDoc(collection(db, 'products'), cleanObject({
         ...product,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
+        shopId: cleanShopId,
+        status: product.status || 'ACTIVE',
+        isActive: product.isActive !== false,
+        createdAt: now,
+        updatedAt: now
       }));
       return docRef.id;
     } catch (err) {
@@ -253,18 +257,204 @@ export const ProductService = {
       throw err;
     }
   },
-  batchAdd: async (products: Omit<Product, 'id'>[]) => {
+  batchAdd: async (
+    products: Omit<Product, 'id'>[],
+    options?: {
+      shopId?: string;
+      user?: { uid?: string; name?: string };
+      importBatchId?: string;
+    }
+  ): Promise<{
+    insertedCount: number;
+    skippedDuplicateCount: number;
+    failedItems: Array<{ product: Omit<Product, 'id'>; error: string }>;
+    insertedProductIds: string[];
+  }> => {
+    if (!Array.isArray(products) || products.length === 0) {
+      return {
+        insertedCount: 0,
+        skippedDuplicateCount: 0,
+        failedItems: [],
+        insertedProductIds: []
+      };
+    }
+
+    const cleanShopId = String(options?.shopId || products[0]?.shopId || '').trim();
+    if (!cleanShopId) {
+      throw new Error('Shop ID is required for bulk product import.');
+    }
+
     try {
-      const batch = writeBatch(db);
-      for (const product of products) {
-        const docRef = doc(collection(db, 'products'));
-        batch.set(docRef, cleanObject({
-          ...product,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString()
-        }));
+      // Idempotency & no-overwrite check against existing active products in this shop ONLY
+      const existingSnap = await getDocs(
+        query(collection(db, 'products'), where('shopId', '==', cleanShopId))
+      );
+
+      const existingNames = new Set<string>();
+      const existingSkus = new Set<string>();
+      const existingBarcodes = new Set<string>();
+
+      existingSnap.forEach((docSnap) => {
+        const data = docSnap.data() as Partial<Product>;
+        if (data.isDeleted) return;
+        const nameKey = String(data.name || '').trim().toLowerCase();
+        const skuKey = String(data.sku || '').trim().toLowerCase();
+        const barcodeKey = String(data.barcode || '').trim().toLowerCase();
+        if (nameKey) existingNames.add(nameKey);
+        if (skuKey) existingSkus.add(skuKey);
+        if (barcodeKey) existingBarcodes.add(barcodeKey);
+      });
+
+      const failedItems: Array<{ product: Omit<Product, 'id'>; error: string }> = [];
+      const candidates: Array<{ product: Omit<Product, 'id'> & { shopId: string }; openingStock: number }> = [];
+      let skippedDuplicateCount = 0;
+
+      for (const rawProduct of products) {
+        const itemShopId = String(rawProduct.shopId || cleanShopId).trim();
+        if (itemShopId !== cleanShopId) {
+          failedItems.push({
+            product: rawProduct,
+            error: `Cross-tenant product rejected (${itemShopId} !== ${cleanShopId})`
+          });
+          continue;
+        }
+
+        const nameKey = String(rawProduct.name || '').trim().toLowerCase();
+        const skuKey = String(rawProduct.sku || '').trim().toLowerCase();
+        const barcodeKey = String(rawProduct.barcode || '').trim().toLowerCase();
+
+        if (
+          (nameKey && existingNames.has(nameKey)) ||
+          (skuKey && existingSkus.has(skuKey)) ||
+          (barcodeKey && existingBarcodes.has(barcodeKey))
+        ) {
+          skippedDuplicateCount++;
+          continue;
+        }
+
+        if (nameKey) existingNames.add(nameKey);
+        if (skuKey) existingSkus.add(skuKey);
+        if (barcodeKey) existingBarcodes.add(barcodeKey);
+
+        const openingStock = Math.max(0, safeNum(rawProduct.openingStock));
+        candidates.push({
+          product: {
+            ...rawProduct,
+            shopId: cleanShopId,
+            openingStock,
+            status: rawProduct.status || 'ACTIVE',
+            isActive: rawProduct.isActive !== false
+          },
+          openingStock
+        });
       }
-      await batch.commit();
+
+      const chunks = planProductImportBatches(candidates, 400);
+      const insertedProductIds: string[] = [];
+      let insertedCount = 0;
+
+      for (const chunk of chunks) {
+        const batch = writeBatch(db);
+        const now = new Date().toISOString();
+        const chunkIds: string[] = [];
+
+        for (const { product, openingStock } of chunk) {
+          const productRef = doc(collection(db, 'products'));
+          chunkIds.push(productRef.id);
+
+          batch.set(
+            productRef,
+            cleanObject({
+              ...product,
+              shopId: cleanShopId,
+              status: product.status || 'ACTIVE',
+              isActive: product.isActive !== false,
+              ...(options?.importBatchId ? { importBatchId: options.importBatchId } : {}),
+              createdAt: now,
+              updatedAt: now
+            })
+          );
+
+          if (openingStock > 0) {
+            const unitCost = roundMoney(safeNum(product.purchasePrice ?? product.unitPrice ?? 0));
+            const stockDocId = getCanonicalStockDocId(cleanShopId, productRef.id, MAIN_WAREHOUSE_PROJECT_ID);
+            const stockRef = doc(db, 'stocks', stockDocId);
+
+            batch.set(
+              stockRef,
+              cleanObject({
+                shopId: cleanShopId,
+                projectId: MAIN_WAREHOUSE_PROJECT_ID,
+                warehouseId: MAIN_WAREHOUSE_PROJECT_ID,
+                productId: productRef.id,
+                productName: product.name,
+                sku: product.sku,
+                uom: product.uom || 'Each',
+                physicalStock: openingStock,
+                quantity: openingStock,
+                availableStock: openingStock,
+                reservedStock: 0,
+                unitCost,
+                inventoryValue: roundMoney(openingStock * unitCost),
+                ledgerSynced: true,
+                lastUpdated: now,
+                updatedAt: now
+              })
+            );
+
+            const movementRef = doc(collection(db, 'stockMovements'));
+            batch.set(
+              movementRef,
+              cleanObject({
+                shopId: cleanShopId,
+                productId: productRef.id,
+                materialId: productRef.id,
+                productName: product.name,
+                materialName: product.name,
+                sku: product.sku,
+                uom: product.uom || 'Each',
+                projectId: MAIN_WAREHOUSE_PROJECT_ID,
+                warehouseId: MAIN_WAREHOUSE_PROJECT_ID,
+                projectName: 'Main Store',
+                type: MovementType.OPENING_STOCK,
+                quantity: openingStock,
+                currentStock: openingStock,
+                unitCost,
+                referenceType: 'BULK_IMPORT',
+                referenceId: options?.importBatchId || 'BULK_IMPORT',
+                remarks: `Opening stock initialized via bulk import (${openingStock} ${product.uom || 'units'})`,
+                userId: options?.user?.uid || 'system',
+                userName: options?.user?.name || 'System User',
+                createdAt: now,
+                updatedAt: now
+              })
+            );
+          }
+        }
+
+        try {
+          await batch.commit();
+          insertedCount += chunk.length;
+          insertedProductIds.push(...chunkIds);
+        } catch (chunkErr: any) {
+          handleFirestoreError(chunkErr, OperationType.CREATE, 'products');
+          const reason = chunkErr?.message || 'Firestore batch write failed';
+          for (const { product } of chunk) {
+            failedItems.push({ product, error: reason });
+          }
+        }
+      }
+
+      if (insertedCount > 0) {
+        notifyInventoryUpdated(cleanShopId);
+      }
+
+      return {
+        insertedCount,
+        skippedDuplicateCount,
+        failedItems,
+        insertedProductIds
+      };
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'products');
       throw err;
@@ -1833,15 +2023,20 @@ export const UserService = {
 };
 
 export const CatalogImportService = {
-  subscribe: (callback: (imports: any[]) => void) => {
-    return onSnapshot(collection(db, 'catalogImports'), (snapshot) => {
-      callback(snapshot.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'catalogImports'));
+  subscribe: (callback: (imports: any[]) => void, options?: SubscriptionOptions) => {
+    return subscribeCollectionWithShopFallback<any>(
+      'catalogImports',
+      (items) => items,
+      callback,
+      options
+    );
   },
   add: async (importLog: any) => {
     try {
+      const cleanShopId = String(importLog?.shopId || '').trim();
       const docRef = await addDoc(collection(db, 'catalogImports'), cleanObject({
         ...importLog,
+        ...(cleanShopId ? { shopId: cleanShopId } : {}),
         createdAt: new Date().toISOString()
       }));
       return docRef.id;
@@ -3308,22 +3503,405 @@ export const ReturnToStoreService = {
 };
 
 export const ReturnToVendorService = {
-  subscribe: (callback: (returns: ReturnToVendor[]) => void) => {
-    return onSnapshot(collection(db, 'returnsToVendor'), (snapshot) => {
-      const active = snapshot.docs
-        .map(d => ({ id: d.id, ...d.data() } as ReturnToVendor))
-        .filter((r: any) => !r.isDeleted);
-      callback(active);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'returnsToVendor'));
+  subscribe: (callback: (returns: ReturnToVendor[]) => void, options?: SubscriptionOptions) => {
+    return subscribeCollectionWithShopFallback<ReturnToVendor>(
+      'returnsToVendor',
+      (items) =>
+        items
+          .filter((r: any) => !r.isDeleted)
+          .sort((a, b) => (new Date(b.returnDate || b.createdAt || 0).getTime() || 0) - (new Date(a.returnDate || a.createdAt || 0).getTime() || 0)),
+      callback,
+      options
+    );
   },
   create: async (ret: Omit<ReturnToVendor, 'id'>) => {
+    const cleanShopId = String(ret.shopId || '').trim();
+    if (!cleanShopId) {
+      throw new Error('Shop ID is required to create a purchase return.');
+    }
     try {
       await addDoc(collection(db, 'returnsToVendor'), cleanObject({
         ...ret,
+        shopId: cleanShopId,
         createdAt: new Date().toISOString()
       }));
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'returnsToVendor');
+      throw err;
+    }
+  },
+  processPurchaseReturn: async (
+    payload: {
+      shopId: string;
+      supplierId: string;
+      supplierName: string;
+      sourceType: 'PO' | 'GRN' | 'MANUAL';
+      poId?: string;
+      poNumber?: string;
+      grnId?: string;
+      grnNumber?: string;
+      manualRef?: string;
+      returnDate?: string;
+      reasonCategory: ReturnToVendor['reasonCategory'];
+      reason: string;
+      remarks?: string;
+      damageStatus?: boolean;
+      items: Array<{
+        productId: string;
+        productName: string;
+        sku?: string;
+        uom?: string;
+        receivedQty: number;
+        previouslyReturnedQty: number;
+        availableReturnQty: number;
+        returnQty: number;
+        purchasePrice: number;
+      }>;
+      idempotencyKey?: string;
+    },
+    user?: any
+  ): Promise<ReturnToVendor> => {
+    const cleanShopId = String(payload.shopId || '').trim();
+    if (!cleanShopId) throw new Error('Shop ID is required to process a purchase return.');
+    if (!payload.supplierId?.trim() || !payload.supplierName?.trim()) {
+      throw new Error('Supplier is required for a purchase return.');
+    }
+
+    const selectedItems = (payload.items || []).filter((i) => safeNum(i.returnQty) > 0);
+    if (selectedItems.length === 0) {
+      throw new Error('Select at least one product with a return quantity greater than 0.');
+    }
+
+    const year = new Date().getFullYear();
+    const cleanIdemKey = payload.idempotencyKey?.trim();
+    const rtvRef = cleanIdemKey
+      ? doc(db, 'returnsToVendor', `${cleanShopId}_${cleanIdemKey}`)
+      : doc(collection(db, 'returnsToVendor'));
+    const counterRef = doc(db, 'shopCounters', `${cleanShopId}_PR_RET_${year}`);
+    const now = new Date().toISOString();
+    const returnDate = payload.returnDate || now;
+
+    // Pre-fetch existing returns & stocks strictly scoped by shopId for cumulative cap & stock discovery
+    const uniqueProductIds = Array.from(new Set(selectedItems.map((i) => i.productId).filter(Boolean)));
+    const pidChunks: string[][] = [];
+    for (let i = 0; i < uniqueProductIds.length; i += 10) {
+      pidChunks.push(uniqueProductIds.slice(i, i + 10));
+    }
+
+    let initialSeedCount = 1;
+    const [existingRtvs, discoveredStockBatches, preCounterSnap, scopedPos, scopedGoodsReceipts, scopedGrns] = await Promise.all([
+      fetchCollectionWithShopFallback<ReturnToVendor>('returnsToVendor', cleanShopId).catch(() => [] as ReturnToVendor[]),
+      Promise.all(pidChunks.map((c) => fetchCollectionWithShopFallback<Stock>('stocks', cleanShopId, c).catch(() => [] as Stock[]))),
+      getDoc(counterRef).catch(() => null),
+      payload.poId ? fetchCollectionWithShopFallback<PurchaseOrder>('purchaseOrders', cleanShopId).catch(() => [] as PurchaseOrder[]) : Promise.resolve([] as PurchaseOrder[]),
+      fetchCollectionWithShopFallback<GoodsReceipt & { id: string }>('goodsReceipts', cleanShopId).catch(() => [] as Array<GoodsReceipt & { id: string }>),
+      fetchCollectionWithShopFallback<GRN>('grns', cleanShopId).catch(() => [] as GRN[])
+    ]);
+
+    if (preCounterSnap && preCounterSnap.exists()) {
+      initialSeedCount = (safeNum(preCounterSnap.data()?.currentCount ?? preCounterSnap.data()?.count) || 0) + 1;
+    } else {
+      initialSeedCount = (existingRtvs.length || 0) + 1;
+    }
+
+    const discoveredStockIdsByProduct: Record<string, string[]> = {};
+    discoveredStockBatches.flat().forEach((s) => {
+      if ((s as any).isDeleted || !s.productId || !matchesShopScope((s as any).shopId, cleanShopId)) return;
+      if (!discoveredStockIdsByProduct[s.productId]) discoveredStockIdsByProduct[s.productId] = [];
+      discoveredStockIdsByProduct[s.productId].push(s.id);
+    });
+
+    try {
+      const completedReturn = await runTransaction(db, async (transaction) => {
+        // --- READ PHASE ---
+        if (cleanIdemKey) {
+          const existingSnap = await transaction.get(rtvRef);
+          if (existingSnap.exists()) {
+            return existingSnap.data() as ReturnToVendor;
+          }
+        }
+
+        const counterSnap = await transaction.get(counterRef);
+        const nextCount = counterSnap.exists()
+          ? (safeNum(counterSnap.data()?.currentCount ?? counterSnap.data()?.count) || 0) + 1
+          : initialSeedCount;
+        const returnNumber = `PR-RET-${year}-${String(nextCount).padStart(5, '0')}`;
+
+        const poRef = payload.poId ? doc(db, 'purchaseOrders', payload.poId) : null;
+        const poSnap = poRef ? await transaction.get(poRef) : null;
+        const grnRefDoc = payload.grnId
+          ? doc(db, payload.sourceType === 'GRN' && scopedGoodsReceipts.some(g => g.receiptId === payload.grnId) ? 'goodsReceipts' : 'grns', payload.grnId)
+          : null;
+        const grnSnap = grnRefDoc ? await transaction.get(grnRefDoc) : null;
+
+        if (payload.poId && poSnap?.exists() && !matchesShopScope(poSnap.data()?.shopId, cleanShopId)) {
+          throw new Error('Selected Purchase Order does not belong to the active shop.');
+        }
+        if (payload.grnId && grnSnap?.exists() && !matchesShopScope(grnSnap.data()?.shopId, cleanShopId)) {
+          throw new Error('Selected GRN does not belong to the active shop.');
+        }
+
+        const productsMap: Record<string, Product> = {};
+        const stockReadsByProduct: Record<string, { refs: any[]; snaps: any[] }> = {};
+
+        for (const pid of uniqueProductIds) {
+          const pSnap = await transaction.get(doc(db, 'products', pid));
+          if (pSnap.exists()) {
+            productsMap[pid] = { id: pSnap.id, ...pSnap.data() } as Product;
+          }
+          const candidateIds = Array.from(new Set([
+            ...getCandidateStockDocIds(cleanShopId, pid, MAIN_WAREHOUSE_PROJECT_ID),
+            ...(discoveredStockIdsByProduct[pid] || [])
+          ]));
+          const refs = candidateIds.map((id) => doc(db, 'stocks', id));
+          const snaps = await Promise.all(refs.map((r) => transaction.get(r)));
+          stockReadsByProduct[pid] = { refs, snaps };
+        }
+
+        // Verify cumulative PO / GRN return caps if linked
+        if (payload.sourceType !== 'MANUAL' && (payload.poId || payload.grnId)) {
+          const linkedPo = poSnap?.exists()
+            ? ({ id: poSnap.id, ...poSnap.data() } as PurchaseOrder)
+            : scopedPos.find((p) => p.id === payload.poId);
+          const linkedGoodsReceipt =
+            payload.sourceType === 'GRN' && grnSnap?.exists() && 'newlyReceivedQty' in ((grnSnap.data() as any)?.items?.[0] || {})
+              ? ({ receiptId: grnSnap.id, ...grnSnap.data() } as GoodsReceipt)
+              : scopedGoodsReceipts.find((g) => g.receiptId === payload.grnId) || null;
+          const linkedGrn =
+            !linkedGoodsReceipt && grnSnap?.exists()
+              ? ({ id: grnSnap.id, ...grnSnap.data() } as GRN)
+              : scopedGrns.find((g) => g.id === payload.grnId) || null;
+
+          const eligibleLines = getEligiblePurchaseReturnItems({
+            shopId: cleanShopId,
+            po: linkedPo || null,
+            grn: linkedGrn,
+            goodsReceipt: linkedGoodsReceipt,
+            allGoodsReceipts: scopedGoodsReceipts,
+            allGrns: scopedGrns,
+            products: Object.values(productsMap),
+            stocks: [],
+            existingPurchaseReturns: existingRtvs
+          });
+
+          const eligibleByPid = new Map(eligibleLines.map((l) => [l.productId, l]));
+          for (const item of selectedItems) {
+            const elig = eligibleByPid.get(item.productId);
+            if (!elig) {
+              throw new Error(`${item.productName} was not found as a received item on the selected document.`);
+            }
+            if (safeNum(item.returnQty) > elig.availableReturnQty) {
+              throw new Error(
+                `${item.productName}: Requested return quantity (${item.returnQty}) exceeds available returnable quantity (${elig.availableReturnQty}).`
+              );
+            }
+          }
+        }
+
+        // --- WRITE PHASE ---
+        const normalizedLines: NonNullable<ReturnToVendor['items']> = [];
+        let totalQuantity = 0;
+        let totalReturnValue = 0;
+
+        for (const item of selectedItems) {
+          const returnQty = safeNum(item.returnQty);
+          const product = productsMap[item.productId];
+          const identity = resolveProductIdentity(item.productId, product ? [product] : [], {
+            productName: item.productName,
+            sku: item.sku,
+            uom: item.uom,
+            unitPrice: item.purchasePrice
+          });
+
+          const { refs, snaps } = stockReadsByProduct[item.productId];
+          const matchedStocks: Stock[] = [];
+          const matchedRefs: Array<{ id: string; ref: any }> = [];
+          snaps.forEach((snap: any, idx: number) => {
+            if (snap.exists() && matchesShopScope(snap.data()?.shopId, cleanShopId)) {
+              matchedStocks.push({ id: snap.id, ...snap.data() } as Stock);
+              matchedRefs.push({ id: snap.id, ref: refs[idx] });
+            }
+          });
+
+          const existingStock = resolveAuthoritativeStockRecord(
+            item.productId,
+            MAIN_WAREHOUSE_PROJECT_ID,
+            matchedStocks,
+            cleanShopId
+          );
+          const currentQty = existingStock
+            ? safeNum(existingStock.physicalStock ?? (existingStock as any).quantity ?? 0)
+            : 0;
+          const currentReserved = existingStock ? safeNum(existingStock.reservedStock ?? 0) : 0;
+
+          if (currentQty < returnQty) {
+            throw new Error(
+              `Insufficient main store stock for ${identity.productName}: available ${currentQty}, cannot return ${returnQty}.`
+            );
+          }
+
+          const newQty = Math.max(0, Math.round((currentQty - returnQty + Number.EPSILON) * 1000) / 1000);
+          const unitCost = roundMoney(safeNum(item.purchasePrice || identity.unitPrice || existingStock?.unitCost || 0));
+          const canonicalId = getCanonicalStockDocId(cleanShopId, item.productId, MAIN_WAREHOUSE_PROJECT_ID);
+          const canonicalRef = doc(db, 'stocks', canonicalId);
+
+          const stockPayload = cleanObject({
+            shopId: cleanShopId,
+            projectId: MAIN_WAREHOUSE_PROJECT_ID,
+            warehouseId: MAIN_WAREHOUSE_PROJECT_ID,
+            productId: item.productId,
+            productName: identity.productName,
+            sku: identity.sku,
+            uom: identity.uom,
+            quantity: newQty,
+            physicalStock: newQty,
+            reservedStock: currentReserved,
+            availableStock: Math.max(0, newQty - currentReserved),
+            unitCost,
+            inventoryValue: roundMoney(newQty * unitCost),
+            ledgerSynced: true,
+            lastUpdated: now,
+            updatedAt: now
+          });
+
+          transaction.set(canonicalRef, { id: canonicalId, ...stockPayload }, { merge: true });
+          for (const legacy of matchedRefs) {
+            if (legacy.id !== canonicalId) {
+              transaction.set(legacy.ref, { id: legacy.id, ...stockPayload }, { merge: true });
+            }
+          }
+
+          const movementRef = doc(collection(db, 'stockMovements'));
+          transaction.set(
+            movementRef,
+            cleanObject({
+              id: movementRef.id,
+              shopId: cleanShopId,
+              productId: item.productId,
+              materialId: item.productId,
+              productName: identity.productName,
+              materialName: identity.productName,
+              sku: identity.sku || 'UNKNOWN',
+              uom: identity.uom,
+              projectId: MAIN_WAREHOUSE_PROJECT_ID,
+              warehouseId: MAIN_WAREHOUSE_PROJECT_ID,
+              projectName: 'Main Store',
+              type: MovementType.RETURN_TO_VENDOR,
+              quantity: -returnQty,
+              previousQuantity: currentQty,
+              newQuantity: newQty,
+              currentStock: newQty,
+              unitCost,
+              vendor: payload.supplierName,
+              referenceId: rtvRef.id,
+              referenceType: 'RETURN_TO_VENDOR',
+              referenceNumber: returnNumber,
+              remarks: `Purchase Return (${returnNumber}) to ${payload.supplierName}${payload.poNumber ? ` against PO ${payload.poNumber}` : ''}${payload.grnNumber ? ` / GRN ${payload.grnNumber}` : ''} — Reason: ${payload.reason}`,
+              userId: user?.uid || 'system',
+              userName: user?.name || user?.email || 'Staff',
+              createdAt: now,
+              updatedAt: now
+            })
+          );
+
+          const lineTotal = roundMoney(returnQty * unitCost);
+          totalQuantity += returnQty;
+          totalReturnValue = roundMoney(totalReturnValue + lineTotal);
+
+          normalizedLines.push({
+            productId: item.productId,
+            productName: identity.productName,
+            sku: identity.sku,
+            uom: identity.uom,
+            receivedQty: safeNum(item.receivedQty),
+            previouslyReturnedQty: safeNum(item.previouslyReturnedQty),
+            availableReturnQty: safeNum(item.availableReturnQty),
+            returnQty,
+            purchasePrice: unitCost,
+            lineTotal
+          });
+        }
+
+        const primaryLine = normalizedLines[0];
+        const summaryName =
+          normalizedLines.length > 1
+            ? `${primaryLine.productName} (+${normalizedLines.length - 1} more)`
+            : primaryLine.productName;
+
+        const finalDoc: ReturnToVendor = {
+          id: rtvRef.id,
+          shopId: cleanShopId,
+          rtvNumber: returnNumber,
+          returnNumber,
+          vendorId: payload.supplierId,
+          vendorName: payload.supplierName,
+          supplierId: payload.supplierId,
+          supplierName: payload.supplierName,
+          productId: primaryLine.productId,
+          productName: summaryName,
+          sku: primaryLine.sku,
+          quantity: totalQuantity,
+          projectId: MAIN_WAREHOUSE_PROJECT_ID,
+          projectName: 'Main Store',
+          reason: payload.reason,
+          reasonCategory: payload.reasonCategory,
+          remarks: payload.remarks || payload.manualRef || '',
+          damageStatus: Boolean(payload.damageStatus || payload.reasonCategory === 'Damaged Goods' || payload.reasonCategory === 'Expired Products'),
+          sourceType: payload.sourceType,
+          poId: payload.poId,
+          poNumber: payload.poNumber,
+          grnId: payload.grnId,
+          grnNumber: payload.grnNumber,
+          poRef: payload.poNumber || payload.manualRef || '',
+          grnRef: payload.grnNumber || '',
+          returnDate,
+          items: normalizedLines,
+          totalQuantity,
+          totalReturnValue,
+          status: 'COMPLETED',
+          approvedBy: user?.uid || 'system',
+          approvedByName: user?.name || user?.email || 'Owner/Manager',
+          createdBy: user?.uid || 'system',
+          createdByName: user?.name || user?.email || 'Owner/Manager',
+          idempotencyKey: cleanIdemKey,
+          createdAt: now,
+          completedAt: now
+        };
+
+        transaction.set(counterRef, {
+          shopId: cleanShopId,
+          prefix: 'PR-RET',
+          year,
+          currentCount: nextCount,
+          updatedAt: now
+        }, { merge: true });
+
+        transaction.set(rtvRef, cleanObject(finalDoc));
+        return finalDoc;
+      });
+
+      notifyInventoryUpdated(cleanShopId);
+
+      await AuditService.logEvent(
+        cleanShopId,
+        'PURCHASE_RETURN_CREATED',
+        'ReturnToVendor',
+        completedReturn.id,
+        `Processed Purchase Return ${completedReturn.returnNumber} to "${payload.supplierName}" (${completedReturn.totalQuantity} units, Value ₹${(completedReturn.totalReturnValue || 0).toFixed(2)})`,
+        user,
+        {
+          returnNumber: completedReturn.returnNumber,
+          poNumber: payload.poNumber,
+          grnNumber: payload.grnNumber,
+          sourceType: payload.sourceType,
+          itemCount: completedReturn.items?.length || 1
+        }
+      ).catch(() => {});
+
+      return completedReturn;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'returnsToVendor');
+      throw err;
     }
   },
   approve: async (rtvId: string, approvedBy: string, userName: string) => {
@@ -3335,44 +3913,62 @@ export const ReturnToVendorService = {
         const rtv = rtvSnap.data() as ReturnToVendor;
         if (rtv.status !== 'PENDING') return;
 
-        const stockId = `${rtv.projectId}_${rtv.productId}`;
-        const stockRef = doc(db, 'stocks', stockId);
-        const stockSnap = await transaction.get(stockRef);
+        const cleanShopId = String(rtv.shopId || '').trim();
+        const lines = extractPurchaseReturnLines(rtv);
 
-        if (!stockSnap.exists()) throw new Error("Stock not found for return");
-        const currentQty = stockSnap.data().quantity;
-        if (currentQty < rtv.quantity) throw new Error("Insufficient stock for vendor return");
+        for (const line of lines) {
+          const candidateIds = getCandidateStockDocIds(cleanShopId, line.productId, rtv.projectId || MAIN_WAREHOUSE_PROJECT_ID);
+          const refs = candidateIds.map((id) => doc(db, 'stocks', id));
+          const snaps = await Promise.all(refs.map((r) => transaction.get(r)));
 
-        const newQty = currentQty - rtv.quantity;
+          const matchedStocks: Stock[] = [];
+          snaps.forEach((s) => {
+            if (s.exists() && matchesShopScope(s.data()?.shopId, cleanShopId)) {
+              matchedStocks.push({ id: s.id, ...s.data() } as Stock);
+            }
+          });
+          const existingStock = resolveAuthoritativeStockRecord(
+            line.productId,
+            rtv.projectId || MAIN_WAREHOUSE_PROJECT_ID,
+            matchedStocks,
+            cleanShopId
+          );
+          if (!existingStock) throw new Error("Stock not found for return");
+          const currentQty = safeNum(existingStock.physicalStock ?? (existingStock as any).quantity ?? 0);
+          if (currentQty < line.quantity) throw new Error("Insufficient stock for vendor return");
 
-        // Update Stock
-        transaction.update(stockRef, { 
-          quantity: newQty, 
-          lastUpdated: new Date().toISOString() 
-        });
+          const newQty = currentQty - line.quantity;
+          const canonicalId = getCanonicalStockDocId(cleanShopId, line.productId, rtv.projectId || MAIN_WAREHOUSE_PROJECT_ID);
+          transaction.set(doc(db, 'stocks', canonicalId), cleanObject({
+            shopId: cleanShopId || undefined,
+            projectId: rtv.projectId || MAIN_WAREHOUSE_PROJECT_ID,
+            productId: line.productId,
+            quantity: newQty,
+            physicalStock: newQty,
+            availableStock: newQty,
+            lastUpdated: new Date().toISOString()
+          }), { merge: true });
 
-        // Update Return Status
-        transaction.update(rtvRef, { status: 'APPROVED', approvedBy });
+          const productSnap = await transaction.get(doc(db, 'products', line.productId));
+          const product = productSnap.exists() ? productSnap.data() as Product : undefined;
 
-        // Log Movement
-        const productSnap = await transaction.get(doc(db, 'products', rtv.productId));
-        const projectSnap = await transaction.get(doc(db, 'projects', rtv.projectId));
-        const product = productSnap.exists() ? productSnap.data() as Product : undefined;
-        const project = projectSnap.exists() ? projectSnap.data() as Project : undefined;
+          await logMovement(transaction, {
+            shopId: cleanShopId || undefined,
+            productId: line.productId,
+            projectId: rtv.projectId || MAIN_WAREHOUSE_PROJECT_ID,
+            type: MovementType.RETURN_TO_VENDOR,
+            quantity: -line.quantity,
+            currentStock: newQty,
+            userId: approvedBy,
+            userName: userName,
+            referenceId: rtvId,
+            referenceType: 'RETURN_TO_VENDOR',
+            referenceNumber: rtv.rtvNumber,
+            remarks: rtv.reason
+          }, product);
+        }
 
-        await logMovement(transaction, {
-          productId: rtv.productId,
-          projectId: rtv.projectId,
-          type: MovementType.RETURN_TO_VENDOR,
-          quantity: -rtv.quantity,
-          currentStock: newQty,
-          userId: approvedBy,
-          userName: userName,
-          referenceId: rtvId,
-          referenceType: 'RETURN_TO_VENDOR',
-          referenceNumber: rtv.rtvNumber,
-          remarks: rtv.reason
-        }, product, project);
+        transaction.update(rtvRef, { status: 'APPROVED', approvedBy, approvedByName: userName, completedAt: new Date().toISOString() });
       });
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `returnsToVendor/${rtvId}/approve`);
@@ -3752,17 +4348,51 @@ export const VendorDocumentService = {
   }
 };
 
+async function resolveSupplierDocumentSnapshot(
+  supplierId: string,
+  shopId?: string,
+  docId?: string
+) {
+  const cleanSupplierId = String(supplierId || '').trim();
+  const cleanDocId = String(docId || '').trim();
+  const cleanShopId = String(shopId || '').trim();
+
+  const candidateIds = Array.from(new Set([cleanDocId, cleanSupplierId].filter(Boolean)));
+  for (const id of candidateIds) {
+    const ref = doc(db, 'suppliers', id);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      return snap;
+    }
+  }
+
+  if (cleanShopId && cleanSupplierId) {
+    const q = query(
+      collection(db, 'suppliers'),
+      where('shopId', '==', cleanShopId),
+      where('supplierId', '==', cleanSupplierId)
+    );
+    const qSnap = await getDocs(q);
+    if (!qSnap.empty) {
+      return qSnap.docs[0];
+    }
+  }
+
+  throw new Error('Supplier not found.');
+}
+
 export const SupplierService = {
   subscribe: (shopId: string, callback: (suppliers: Supplier[]) => void) => {
-    if (!shopId) {
+    const cleanShopId = String(shopId || '').trim();
+    if (!cleanShopId) {
       callback([]);
       return () => {};
     }
-    const q = query(collection(db, 'suppliers'), where('shopId', '==', shopId));
+    const q = query(collection(db, 'suppliers'), where('shopId', '==', cleanShopId));
     return onSnapshot(q, (snapshot) => {
       const list = snapshot.docs.map(d => {
         const data = d.data() as Supplier;
-        return { ...data, supplierId: data.supplierId || d.id };
+        return { ...data, supplierId: data.supplierId || d.id, docId: d.id };
       });
       callback(list);
     }, (err) => handleFirestoreError(err, OperationType.LIST, 'suppliers'));
@@ -3801,18 +4431,19 @@ export const SupplierService = {
     );
     return docRef.id;
   },
-  update: async (supplierId: string, data: Partial<Supplier>, user?: any) => {
-    const ref = doc(db, 'suppliers', supplierId);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) throw new Error("Supplier not found.");
+  update: async (supplierId: string, data: Partial<Supplier>, user?: any, shopId?: string, docId?: string) => {
+    const snap = await resolveSupplierDocumentSnapshot(supplierId, shopId || user?.shopId, docId);
     const existing = snap.data() as Supplier;
+    if (shopId && !matchesShopScope(existing.shopId, shopId)) {
+      throw new Error('Cross-shop access denied: supplier belongs to another shop.');
+    }
     assertAuthorizedMappingAccess(existing.shopId, user);
 
     if (data.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.email)) {
       throw new Error("Invalid email format.");
     }
 
-    const { shopId: _ignoredShopId, supplierId: _ignoredSupId, ...safeData } = data as any;
+    const { shopId: _ignoredShopId, supplierId: _ignoredSupId, docId: _ignoredDocId, ...safeData } = data as any;
     const now = new Date().toISOString();
     const payload = cleanObject({
       ...safeData,
@@ -3821,37 +4452,90 @@ export const SupplierService = {
       updatedAt: now,
       updatedBy: user?.uid || auth.currentUser?.uid || 'system'
     });
-    await updateDoc(ref, payload);
+    await updateDoc(snap.ref, payload);
     await AuditService.logEvent(
       existing.shopId,
       'SUPPLIER_UPDATED',
       'Supplier',
-      supplierId,
+      existing.supplierId || snap.id,
       `Updated supplier "${payload.supplierName || existing.supplierName}"`,
       user
     );
   },
-  deactivate: async (supplierId: string, user?: any) => {
-    const ref = doc(db, 'suppliers', supplierId);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) throw new Error("Supplier not found.");
+  setStatus: async (
+    supplierId: string,
+    isActive: boolean,
+    user?: any,
+    shopId?: string,
+    docId?: string
+  ): Promise<{
+    supplierId: string;
+    docId: string;
+    isActive: boolean;
+    changed: boolean;
+    supplier: Supplier;
+  }> => {
+    const snap = await resolveSupplierDocumentSnapshot(supplierId, shopId || user?.shopId, docId);
     const existing = snap.data() as Supplier;
+    if (shopId && !matchesShopScope(existing.shopId, shopId)) {
+      throw new Error('Cross-shop access denied: supplier belongs to another shop.');
+    }
     assertAuthorizedMappingAccess(existing.shopId, user);
 
+    const currentlyActive = existing.isActive !== false;
+    const resolvedSupplierId = existing.supplierId || snap.id;
+    if (currentlyActive === isActive) {
+      return {
+        supplierId: resolvedSupplierId,
+        docId: snap.id,
+        isActive: currentlyActive,
+        changed: false,
+        supplier: { ...existing, supplierId: resolvedSupplierId, docId: snap.id }
+      };
+    }
+
     const now = new Date().toISOString();
-    await updateDoc(ref, {
-      isActive: false,
-      updatedAt: now,
-      updatedBy: user?.uid || auth.currentUser?.uid || 'system'
-    });
+    const actorId = user?.uid || auth.currentUser?.uid || 'system';
+    try {
+      await updateDoc(snap.ref, {
+        isActive,
+        updatedAt: now,
+        updatedBy: actorId
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `suppliers/${snap.id}`);
+      throw err;
+    }
+
     await AuditService.logEvent(
       existing.shopId,
-      'SUPPLIER_DEACTIVATED',
+      isActive ? 'SUPPLIER_ACTIVATED' : 'SUPPLIER_DEACTIVATED',
       'Supplier',
-      supplierId,
-      `Deactivated supplier "${existing.supplierName}"`,
+      resolvedSupplierId,
+      `${isActive ? 'Activated' : 'Deactivated'} supplier "${existing.supplierName}"`,
       user
     );
+
+    return {
+      supplierId: resolvedSupplierId,
+      docId: snap.id,
+      isActive,
+      changed: true,
+      supplier: {
+        ...existing,
+        supplierId: resolvedSupplierId,
+        docId: snap.id,
+        isActive,
+        updatedAt: now,
+        updatedBy: actorId
+      }
+    };
+  },
+  deactivate: async (supplierId: string, user?: any, shopId?: string, docId?: string) => {
+    return SupplierService.setStatus(supplierId, false, user, shopId, docId);
+  },
+  activate: async (supplierId: string, user?: any, shopId?: string, docId?: string) => {
+    return SupplierService.setStatus(supplierId, true, user, shopId, docId);
   }
 };
 
@@ -4484,7 +5168,12 @@ export const ReorderApprovalService = {
 
 export const GoodsReceiptService = {
   subscribe: (shopId: string, callback: (receipts: GoodsReceipt[]) => void) => {
-    const q = shopId ? query(collection(db, 'goodsReceipts'), where('shopId', '==', shopId)) : collection(db, 'goodsReceipts');
+    const cleanShopId = String(shopId || '').trim();
+    if (!cleanShopId) {
+      callback([]);
+      return () => {};
+    }
+    const q = query(collection(db, 'goodsReceipts'), where('shopId', '==', cleanShopId));
     return onSnapshot(q, (snapshot) => {
       const list = snapshot.docs.map(d => ({ receiptId: d.id, ...d.data() } as GoodsReceipt));
       callback(list);
@@ -4824,11 +5513,12 @@ export const NotificationService = {
 
 export const SalesBillingService = {
   subscribeInvoices: (shopId: string, callback: (invoices: SalesInvoice[]) => void) => {
-    if (!shopId) {
+    const cleanShopId = shopId?.trim();
+    if (!cleanShopId) {
       callback([]);
       return () => {};
     }
-    const q = query(collection(db, 'salesInvoices'), where('shopId', '==', shopId));
+    const q = query(collection(db, 'salesInvoices'), where('shopId', '==', cleanShopId));
     return onSnapshot(q, (snapshot) => {
       const list = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as SalesInvoice));
       callback(list.sort((a, b) => (new Date(b.createdAt || b.invoiceDate || 0).getTime() || 0) - (new Date(a.createdAt || a.invoiceDate || 0).getTime() || 0)));
@@ -4836,11 +5526,12 @@ export const SalesBillingService = {
   },
 
   subscribeReturns: (shopId: string, callback: (returns: SalesReturn[]) => void) => {
-    if (!shopId) {
+    const cleanShopId = shopId?.trim();
+    if (!cleanShopId) {
       callback([]);
       return () => {};
     }
-    const q = query(collection(db, 'salesReturns'), where('shopId', '==', shopId));
+    const q = query(collection(db, 'salesReturns'), where('shopId', '==', cleanShopId));
     return onSnapshot(q, (snapshot) => {
       const list = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as SalesReturn));
       callback(list.sort((a, b) => (new Date(b.createdAt || b.returnDate || 0).getTime() || 0) - (new Date(a.createdAt || a.returnDate || 0).getTime() || 0)));
@@ -4848,24 +5539,49 @@ export const SalesBillingService = {
   },
 
   generateInvoiceNumber: async (shopId: string): Promise<string> => {
+    if (!shopId) return `INV-${new Date().getFullYear()}-00001`;
+    const cleanShopId = shopId.trim();
     const year = new Date().getFullYear();
-    const invoicesRef = collection(db, 'salesInvoices');
-    const q = query(invoicesRef, where('shopId', '==', shopId));
-    const snap = await getDocs(q);
-    const count = snap.size + 1;
-    return `INV-${year}-${String(count).padStart(5, '0')}`;
+    const counterRef = doc(db, 'shopCounters', `${cleanShopId}_INV_${year}`);
+    try {
+      const snap = await getDoc(counterRef);
+      if (snap.exists()) {
+        const count = (safeNum(snap.data()?.currentCount ?? snap.data()?.count) || 0) + 1;
+        return `INV-${year}-${String(count).padStart(5, '0')}`;
+      }
+      const invSnap = await getDocs(query(collection(db, 'salesInvoices'), where('shopId', '==', cleanShopId)));
+      const count = (invSnap.size || 0) + 1;
+      return `INV-${year}-${String(count).padStart(5, '0')}`;
+    } catch {
+      return `INV-${year}-00001`;
+    }
   },
 
   finalizeInvoice: async (invoiceData: Omit<SalesInvoice, 'id' | 'invoiceNumber' | 'createdAt' | 'finalizedAt'>, user: any): Promise<SalesInvoice> => {
-    const shopId = invoiceData.shopId;
-    if (!shopId) throw new Error("Shop ID is required for billing.");
+    const cleanShopId = invoiceData.shopId?.trim();
+    if (!cleanShopId) throw new Error("Shop ID is required for billing.");
+    const shopId = cleanShopId;
 
+    const year = new Date().getFullYear();
     const cleanIdemKey = invoiceData.idempotencyKey?.trim();
-    const invoiceNumber = await SalesBillingService.generateInvoiceNumber(shopId);
     const invoiceRef = cleanIdemKey
-      ? doc(db, 'salesInvoices', `${shopId}_${cleanIdemKey}`)
+      ? doc(db, 'salesInvoices', `${cleanShopId}_${cleanIdemKey}`)
       : doc(collection(db, 'salesInvoices'));
+    const counterRef = doc(db, 'shopCounters', `${cleanShopId}_INV_${year}`);
     const now = new Date().toISOString();
+
+    let initialSeedCount = 1;
+    try {
+      const preCounterSnap = await getDoc(counterRef);
+      if (preCounterSnap.exists()) {
+        initialSeedCount = (safeNum(preCounterSnap.data()?.currentCount ?? preCounterSnap.data()?.count) || 0) + 1;
+      } else {
+        const invSnap = await getDocs(query(collection(db, 'salesInvoices'), where('shopId', '==', cleanShopId)));
+        initialSeedCount = (invSnap.size || 0) + 1;
+      }
+    } catch {
+      initialSeedCount = 1;
+    }
 
     const uniqueProductIds = Array.from(new Set(invoiceData.lineItems.map(i => i.productId).filter(Boolean)));
     const chunks: string[][] = [];
@@ -4901,6 +5617,16 @@ export const SalesBillingService = {
           return existingInvSnap.data() as SalesInvoice;
         }
       }
+
+      // Read atomic sequence counter for this shop & financial year inside transaction
+      const counterSnap = await transaction.get(counterRef);
+      let nextCount = 1;
+      if (counterSnap.exists()) {
+        nextCount = (safeNum(counterSnap.data()?.currentCount ?? counterSnap.data()?.count) || 0) + 1;
+      } else {
+        nextCount = initialSeedCount;
+      }
+      const invoiceNumber = `INV-${year}-${String(nextCount).padStart(5, '0')}`;
 
       const productsMap: Record<string, Product> = {};
       const existingStocksByProductId: Record<string, Partial<Stock> & { incomingQuantity?: number } | undefined> = {};
@@ -5028,7 +5754,7 @@ export const SalesBillingService = {
 
       const finalInvoice: SalesInvoice = {
         id: invoiceRef.id,
-        shopId,
+        shopId: cleanShopId,
         invoiceNumber,
         invoiceDate: invoiceData.invoiceDate || now,
         customerName: invoiceData.customerName || 'Walk-in Customer',
@@ -5057,6 +5783,17 @@ export const SalesBillingService = {
         finalizedAt: now
       };
 
+      // Atomically persist sequence counter alongside invoice
+      transaction.set(counterRef, {
+        id: counterRef.id,
+        shopId: cleanShopId,
+        sequenceType: 'INVOICE',
+        year,
+        currentCount: nextCount,
+        lastInvoiceNumber: invoiceNumber,
+        updatedAt: now
+      }, { merge: true });
+
       transaction.set(invoiceRef, cleanObject(finalInvoice));
 
       // Audit Log
@@ -5081,118 +5818,318 @@ export const SalesBillingService = {
   },
 
   processReturn: async (returnPayload: Omit<SalesReturn, 'id' | 'createdAt'>, user: any): Promise<SalesReturn> => {
-    const shopId = returnPayload.shopId;
-    const returnRef = doc(collection(db, 'salesReturns'));
+    const cleanShopId = String(returnPayload.shopId || '').trim();
+    if (!cleanShopId) throw new Error('Shop ID is required to process a sales return.');
+    const sourceType: 'INVOICE' | 'MANUAL' = returnPayload.sourceType || (returnPayload.invoiceId ? 'INVOICE' : 'MANUAL');
+
+    const selectedItems = (returnPayload.returnedItems || []).filter((i) => safeNum(i.quantity) > 0);
+    if (selectedItems.length === 0) {
+      throw new Error('Select at least one returned product with quantity greater than 0.');
+    }
+
+    const year = new Date().getFullYear();
+    const cleanIdemKey = returnPayload.idempotencyKey?.trim();
+    const returnRef = cleanIdemKey
+      ? doc(db, 'salesReturns', `${cleanShopId}_${cleanIdemKey}`)
+      : doc(collection(db, 'salesReturns'));
+    const counterRef = doc(db, 'shopCounters', `${cleanShopId}_SR_${year}`);
     const now = new Date().toISOString();
 
-    return await runTransaction(db, async (transaction) => {
-      const invoiceRef = doc(db, 'salesInvoices', returnPayload.invoiceId);
-      const invoiceSnap = await transaction.get(invoiceRef);
-      if (!invoiceSnap.exists()) {
-        throw new Error("Original invoice not found.");
+    const uniqueProductIds = Array.from(new Set(selectedItems.map((i) => i.productId).filter(Boolean)));
+    const pidChunks: string[][] = [];
+    for (let i = 0; i < uniqueProductIds.length; i += 10) {
+      pidChunks.push(uniqueProductIds.slice(i, i + 10));
+    }
+
+    const [existingReturns, discoveredStockBatches, preCounterSnap] = await Promise.all([
+      fetchCollectionWithShopFallback<SalesReturn>('salesReturns', cleanShopId).catch(() => [] as SalesReturn[]),
+      Promise.all(pidChunks.map((c) => fetchCollectionWithShopFallback<Stock>('stocks', cleanShopId, c).catch(() => [] as Stock[]))),
+      getDoc(counterRef).catch(() => null)
+    ]);
+
+    const initialSeedCount =
+      preCounterSnap && preCounterSnap.exists()
+        ? (safeNum(preCounterSnap.data()?.currentCount ?? preCounterSnap.data()?.count) || 0) + 1
+        : (existingReturns.length || 0) + 1;
+
+    const discoveredStockIdsByProduct: Record<string, string[]> = {};
+    discoveredStockBatches.flat().forEach((s) => {
+      if ((s as any).isDeleted || !s.productId || !matchesShopScope((s as any).shopId, cleanShopId)) return;
+      if (!discoveredStockIdsByProduct[s.productId]) discoveredStockIdsByProduct[s.productId] = [];
+      discoveredStockIdsByProduct[s.productId].push(s.id);
+    });
+
+    const processedReturn = await runTransaction(db, async (transaction) => {
+      // --- READ PHASE ---
+      if (cleanIdemKey) {
+        const existingRetSnap = await transaction.get(returnRef);
+        if (existingRetSnap.exists()) {
+          return existingRetSnap.data() as SalesReturn;
+        }
       }
-      const invoice = invoiceSnap.data() as SalesInvoice;
-      const returnNumber = `RET-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
 
-      const resellableItems = returnPayload.returnedItems.filter(i => i.condition === 'RESELLABLE');
-      const reads = await Promise.all(
-        resellableItems.map(async item => {
-          const candidateIds = getCandidateStockDocIds(shopId, item.productId, MAIN_WAREHOUSE_PROJECT_ID);
-          const refs = candidateIds.map(id => doc(db, 'stocks', id));
-          const snaps = await Promise.all(refs.map(r => transaction.get(r)));
-          const productSnap = await transaction.get(doc(db, 'products', item.productId));
-          return { item, refs, snaps, productSnap };
-        })
-      );
+      const counterSnap = await transaction.get(counterRef);
+      const nextCount = counterSnap.exists()
+        ? (safeNum(counterSnap.data()?.currentCount ?? counterSnap.data()?.count) || 0) + 1
+        : initialSeedCount;
+      const returnNumber = `RET-${year}-${String(nextCount).padStart(5, '0')}`;
 
-      for (const { item, refs, snaps, productSnap } of reads) {
-        const product = productSnap.exists() ? ({ id: productSnap.id, ...productSnap.data() } as Product) : undefined;
-        const identity = resolveProductIdentity(item.productId, product ? [product] : [], { productName: item.productName, unitPrice: item.unitPrice });
+      let invoice: SalesInvoice | null = null;
+      if (sourceType === 'INVOICE') {
+        if (!returnPayload.invoiceId) {
+          throw new Error('Original invoice ID is required.');
+        }
+        const invoiceRef = doc(db, 'salesInvoices', returnPayload.invoiceId);
+        const invoiceSnap = await transaction.get(invoiceRef);
+        if (!invoiceSnap.exists()) {
+          throw new Error('Original invoice not found.');
+        }
+        invoice = { id: invoiceSnap.id, ...invoiceSnap.data() } as SalesInvoice;
+        if (!matchesShopScope(invoice.shopId, cleanShopId)) {
+          throw new Error('Original invoice belongs to another shop.');
+        }
+        if (invoice.invoiceStatus === 'CANCELLED') {
+          throw new Error('Cancelled invoices cannot accept sales returns.');
+        }
+      }
 
+      const productsMap: Record<string, Product> = {};
+      const stockReadsByProduct: Record<string, { refs: any[]; snaps: any[] }> = {};
+
+      for (const pid of uniqueProductIds) {
+        const productSnap = await transaction.get(doc(db, 'products', pid));
+        if (productSnap.exists()) {
+          productsMap[pid] = { id: productSnap.id, ...productSnap.data() } as Product;
+        }
+        const candidateIds = Array.from(new Set([
+          ...getCandidateStockDocIds(cleanShopId, pid, MAIN_WAREHOUSE_PROJECT_ID),
+          ...(discoveredStockIdsByProduct[pid] || [])
+        ]));
+        const refs = candidateIds.map((id) => doc(db, 'stocks', id));
+        const snaps = await Promise.all(refs.map((r) => transaction.get(r)));
+        stockReadsByProduct[pid] = { refs, snaps };
+      }
+
+      // Enforce cumulative sold-minus-returned cap when linked to an invoice
+      if (invoice) {
+        const eligible = getEligibleSalesReturnItems({
+          invoice,
+          existingSalesReturns: existingReturns,
+          products: Object.values(productsMap)
+        });
+        const eligibleByPid = new Map(eligible.map((e) => [e.productId, e]));
+        for (const item of selectedItems) {
+          const elig = eligibleByPid.get(item.productId);
+          if (!elig) {
+            throw new Error(`${item.productName} is not a sold line item on invoice ${invoice.invoiceNumber}.`);
+          }
+          if (safeNum(item.quantity) > elig.availableReturnQty) {
+            throw new Error(
+              `${item.productName}: Cannot return ${item.quantity} — only ${elig.availableReturnQty} unit(s) remain eligible on invoice ${invoice.invoiceNumber}.`
+            );
+          }
+        }
+      }
+
+      // --- WRITE PHASE ---
+      let totalRefundAmount = 0;
+      const normalizedReturnedItems: SalesReturn['returnedItems'] = [];
+
+      for (const item of selectedItems) {
+        const returnQty = safeNum(item.quantity);
+        const unitPrice = roundMoney(safeNum(item.unitPrice));
+        const refundAmount = roundMoney(safeNum(item.refundAmount) > 0 ? safeNum(item.refundAmount) : returnQty * unitPrice);
+        totalRefundAmount = roundMoney(totalRefundAmount + refundAmount);
+
+        const product = productsMap[item.productId];
+        const identity = resolveProductIdentity(item.productId, product ? [product] : [], {
+          productName: item.productName,
+          sku: item.sku,
+          uom: item.uom,
+          unitPrice
+        });
+
+        const { refs, snaps } = stockReadsByProduct[item.productId];
         const matchedStocks: Stock[] = [];
         const matchedRefs: Array<{ id: string; ref: any }> = [];
-        snaps.forEach((snap, idx) => {
-          if (snap.exists() && matchesShopScope(snap.data()?.shopId, shopId)) {
+        snaps.forEach((snap: any, idx: number) => {
+          if (snap.exists() && matchesShopScope(snap.data()?.shopId, cleanShopId)) {
             matchedStocks.push({ id: snap.id, ...snap.data() } as Stock);
             matchedRefs.push({ id: snap.id, ref: refs[idx] });
           }
         });
 
-        const existingStock = resolveAuthoritativeStockRecord(item.productId, MAIN_WAREHOUSE_PROJECT_ID, matchedStocks, shopId);
-        const currentQty = existingStock ? safeNum(existingStock.physicalStock ?? (existingStock as any).quantity ?? 0) : 0;
+        const existingStock = resolveAuthoritativeStockRecord(
+          item.productId,
+          MAIN_WAREHOUSE_PROJECT_ID,
+          matchedStocks,
+          cleanShopId
+        );
+        const currentQty = existingStock
+          ? safeNum(existingStock.physicalStock ?? (existingStock as any).quantity ?? 0)
+          : 0;
         const currentReserved = existingStock ? safeNum(existingStock.reservedStock ?? 0) : 0;
-        const newQty = currentQty + safeNum(item.quantity);
-        const canonicalId = getCanonicalStockDocId(shopId, item.productId, MAIN_WAREHOUSE_PROJECT_ID);
-        const canonicalRef = doc(db, 'stocks', canonicalId);
 
-        const stockPayload = cleanObject({
-          shopId,
-          projectId: MAIN_WAREHOUSE_PROJECT_ID,
-          warehouseId: MAIN_WAREHOUSE_PROJECT_ID,
-          productId: item.productId,
-          productName: identity.productName,
-          sku: identity.sku,
-          uom: identity.uom,
-          quantity: newQty,
-          physicalStock: newQty,
-          reservedStock: currentReserved,
-          availableStock: Math.max(0, newQty - currentReserved),
-          lastUpdated: now,
-          updatedAt: now
-        });
+        if (item.condition === 'RESELLABLE') {
+          const newQty = Math.round((currentQty + returnQty + Number.EPSILON) * 1000) / 1000;
+          const canonicalId = getCanonicalStockDocId(cleanShopId, item.productId, MAIN_WAREHOUSE_PROJECT_ID);
+          const canonicalRef = doc(db, 'stocks', canonicalId);
 
-        transaction.set(canonicalRef, { id: canonicalId, ...stockPayload }, { merge: true });
-        for (const legacy of matchedRefs) {
-          if (legacy.id !== canonicalId) {
-            transaction.set(legacy.ref, { id: legacy.id, ...stockPayload }, { merge: true });
+          const stockPayload = cleanObject({
+            shopId: cleanShopId,
+            projectId: MAIN_WAREHOUSE_PROJECT_ID,
+            warehouseId: MAIN_WAREHOUSE_PROJECT_ID,
+            productId: item.productId,
+            productName: identity.productName,
+            sku: identity.sku,
+            uom: identity.uom,
+            quantity: newQty,
+            physicalStock: newQty,
+            reservedStock: currentReserved,
+            availableStock: Math.max(0, newQty - currentReserved),
+            lastUpdated: now,
+            updatedAt: now
+          });
+
+          transaction.set(canonicalRef, { id: canonicalId, ...stockPayload }, { merge: true });
+          for (const legacy of matchedRefs) {
+            if (legacy.id !== canonicalId) {
+              transaction.set(legacy.ref, { id: legacy.id, ...stockPayload }, { merge: true });
+            }
           }
+
+          const movementRef = doc(collection(db, 'stockMovements'));
+          transaction.set(
+            movementRef,
+            cleanObject({
+              id: movementRef.id,
+              shopId: cleanShopId,
+              productId: item.productId,
+              materialId: item.productId,
+              productName: identity.productName,
+              materialName: identity.productName,
+              sku: identity.sku || 'UNKNOWN',
+              uom: identity.uom,
+              projectId: MAIN_WAREHOUSE_PROJECT_ID,
+              warehouseId: MAIN_WAREHOUSE_PROJECT_ID,
+              projectName: 'Main Store',
+              type: MovementType.RETURN_IN,
+              quantity: returnQty,
+              previousQuantity: currentQty,
+              newQuantity: newQty,
+              currentStock: newQty,
+              reason: `Sales Return (${returnNumber}) — ${invoice ? `Invoice ${invoice.invoiceNumber}` : `Manual Return`}`,
+              referenceType: 'SALES_RETURN',
+              referenceId: returnRef.id,
+              referenceNumber: returnNumber,
+              unitCost: unitPrice,
+              userId: user?.uid || 'system',
+              userName: user?.name || user?.email || 'Staff',
+              createdAt: now,
+              updatedAt: now
+            })
+          );
+        } else {
+          // Non-resellable (DAMAGED / OTHER): keep physical sellable stock unchanged while recording an auditable ledger entry
+          const movementRef = doc(collection(db, 'stockMovements'));
+          transaction.set(
+            movementRef,
+            cleanObject({
+              id: movementRef.id,
+              shopId: cleanShopId,
+              productId: item.productId,
+              materialId: item.productId,
+              productName: identity.productName,
+              materialName: identity.productName,
+              sku: identity.sku || 'UNKNOWN',
+              uom: identity.uom,
+              projectId: MAIN_WAREHOUSE_PROJECT_ID,
+              warehouseId: MAIN_WAREHOUSE_PROJECT_ID,
+              projectName: 'Main Store',
+              type: MovementType.DAMAGED_RETURN,
+              quantity: 0,
+              previousQuantity: currentQty,
+              newQuantity: currentQty,
+              currentStock: currentQty,
+              reason: `Sales Return (${returnNumber}, ${item.condition}: ${returnQty} ${identity.uom} not restocked) — ${invoice ? `Invoice ${invoice.invoiceNumber}` : 'Manual Return'}`,
+              referenceType: 'SALES_RETURN',
+              referenceId: returnRef.id,
+              referenceNumber: returnNumber,
+              unitCost: unitPrice,
+              userId: user?.uid || 'system',
+              userName: user?.name || user?.email || 'Staff',
+              createdAt: now,
+              updatedAt: now
+            })
+          );
         }
 
-        const movementRef = doc(collection(db, 'stockMovements'));
-        transaction.set(movementRef, cleanObject({
-          id: movementRef.id,
-          shopId,
-          productId: item.productId,
+        normalizedReturnedItems.push({
+          ...item,
           productName: identity.productName,
-          sku: identity.sku || 'UNKNOWN',
-          uom: identity.uom,
-          projectId: MAIN_WAREHOUSE_PROJECT_ID,
-          projectName: 'Main Store',
-          type: 'RETURN_IN',
-          quantity: item.quantity,
-          previousQuantity: currentQty,
-          newQuantity: newQty,
-          currentStock: newQty,
-          reason: `Sales Return for Invoice ${invoice.invoiceNumber}`,
-          referenceType: 'SALES_RETURN',
-          referenceId: returnRef.id,
-          referenceNumber: returnNumber,
-          unitCost: item.unitPrice,
-          userId: user?.uid || 'system',
-          userName: user?.name || 'Staff',
-          createdAt: now,
-          updatedAt: now
-        }));
+          sku: identity.sku || item.sku,
+          uom: identity.uom || item.uom,
+          quantity: returnQty,
+          unitPrice,
+          refundAmount
+        });
       }
 
       const finalReturn: SalesReturn = {
         id: returnRef.id,
-        shopId,
+        shopId: cleanShopId,
         returnNumber,
-        invoiceId: returnPayload.invoiceId,
-        invoiceNumber: invoice.invoiceNumber,
+        sourceType,
+        invoiceId: invoice ? invoice.id : (returnPayload.invoiceId || ''),
+        invoiceNumber: invoice ? invoice.invoiceNumber : (returnPayload.invoiceNumber || ''),
+        customerName: returnPayload.customerName || invoice?.customerName || 'Walk-in Customer',
+        customerMobile: returnPayload.customerMobile || invoice?.customerMobile || '',
         returnDate: returnPayload.returnDate || now,
         reason: returnPayload.reason,
+        reasonCategory: returnPayload.reasonCategory || returnPayload.reason,
+        remarks: returnPayload.remarks || '',
         condition: returnPayload.condition,
-        returnedItems: returnPayload.returnedItems,
-        totalRefundAmount: returnPayload.totalRefundAmount,
-        processedBy: user?.name || user?.email || 'Staff',
+        returnedItems: normalizedReturnedItems,
+        totalRefundAmount: returnPayload.totalRefundAmount > 0 ? roundMoney(returnPayload.totalRefundAmount) : totalRefundAmount,
+        status: 'COMPLETED',
+        refundStatus: returnPayload.refundStatus || (returnPayload.refundMode === 'Credit Note' ? 'CREDIT_NOTE' : 'REFUNDED'),
+        refundMode: returnPayload.refundMode || 'Cash',
+        idempotencyKey: cleanIdemKey,
+        processedBy: user?.name || user?.email || returnPayload.processedBy || 'Staff',
+        processedByUid: user?.uid || returnPayload.processedByUid || 'system',
         createdAt: now
       };
+
+      transaction.set(counterRef, {
+        shopId: cleanShopId,
+        prefix: 'RET',
+        year,
+        currentCount: nextCount,
+        updatedAt: now
+      }, { merge: true });
 
       transaction.set(returnRef, cleanObject(finalReturn));
       return finalReturn;
     });
+
+    notifyInventoryUpdated(cleanShopId);
+
+    await AuditService.logEvent(
+      cleanShopId,
+      'SALES_RETURN_CREATED',
+      'SalesReturn',
+      processedReturn.id,
+      `Processed Sales Return ${processedReturn.returnNumber} (${processedReturn.invoiceNumber ? `Inv ${processedReturn.invoiceNumber}` : 'Manual'}, Refund ₹${processedReturn.totalRefundAmount.toFixed(2)})`,
+      user,
+      {
+        returnNumber: processedReturn.returnNumber,
+        invoiceNumber: processedReturn.invoiceNumber,
+        sourceType: processedReturn.sourceType,
+        refundStatus: processedReturn.refundStatus
+      }
+    ).catch(() => {});
+
+    return processedReturn;
   },
 
   cancelInvoice: async (invoiceId: string, reason: string, user: any): Promise<void> => {

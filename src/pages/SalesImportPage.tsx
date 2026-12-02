@@ -78,8 +78,13 @@ export default function SalesImportPage() {
   const [hashDuplicateWarning, setHashDuplicateWarning] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!shopId) return;
-    const unsubProducts = ProductService.subscribe(setProducts);
+    if (!shopId) {
+      setProducts([]);
+      setImportsHistory([]);
+      setSalesRecords([]);
+      return;
+    }
+    const unsubProducts = ProductService.subscribe(setProducts, { shopId });
     const unsubImports = SalesImportService.subscribeImports(shopId, setImportsHistory);
     const unsubRecords = SalesImportService.subscribeSalesRecords(shopId, setSalesRecords);
 

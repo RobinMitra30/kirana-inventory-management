@@ -1,306 +1,350 @@
 import React, { useState, useRef, useEffect } from 'react';
 import * as XLSX from 'xlsx';
-import { 
-  Dialog, 
-  DialogContent, 
-  DialogHeader, 
-  DialogTitle, 
-  DialogFooter 
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogFooter
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Progress } from '@/components/ui/progress';
-import { 
-  Table, 
-  TableBody, 
-  TableCell, 
-  TableHead, 
-  TableHeader, 
-  TableRow 
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow
 } from '@/components/ui/table';
-import { 
-  Upload, 
-  Download, 
-  CheckCircle2, 
-  AlertCircle, 
-  X, 
+import {
+  Upload,
+  Download,
+  CheckCircle2,
+  AlertCircle,
+  AlertTriangle,
   FileSpreadsheet,
-  Trash2,
-  ExternalLink
+  Search
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { Product } from '@/types';
+import { Product, Supplier } from '@/types';
 import { ProductService, CatalogImportService } from '@/services/store';
-import { Search } from 'lucide-react';
-import { formatDateIndian } from "@/utils/dateFormatter";
+import { useAuth } from '@/lib/auth-context';
+import { formatDateIndian } from '@/utils/dateFormatter';
+import {
+  EXPECTED_TEMPLATE_HEADERS,
+  SAMPLE_TEMPLATE_ROWS,
+  BulkProductImportValidationResult,
+  ParsedProductImportRow,
+  buildSampleTemplateWorkbook,
+  parseAndValidateProductWorkbook,
+  planProductImportBatches
+} from '@/utils/bulkProductImport';
 
 interface BulkUploadDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   existingProducts: Product[];
+  suppliers?: Supplier[];
+  shopId?: string;
   currentUser?: { uid: string; name: string };
 }
 
-interface ValidationError {
+interface FailedExportRow {
   row: number;
+  productName: string;
+  sku: string;
   errors: string[];
+  stage: 'VALIDATION' | 'DUPLICATE_AT_COMMIT' | 'WRITE_ERROR';
 }
 
-export function BulkUploadDialog({ open, onOpenChange, existingProducts, currentUser }: BulkUploadDialogProps) {
+export function BulkUploadDialog({
+  open,
+  onOpenChange,
+  existingProducts,
+  suppliers = [],
+  shopId,
+  currentUser
+}: BulkUploadDialogProps) {
+  const { profile, shop, user } = useAuth();
+  const activeShopId = String(shopId || profile?.shopId || shop?.shopId || '').trim();
+
   const [step, setStep] = useState<'upload' | 'preview' | 'importing' | 'summary' | 'history'>('upload');
   const [history, setHistory] = useState<any[]>([]);
   const [historySearch, setHistorySearch] = useState('');
   const [fileName, setFileName] = useState('');
-  const [fileData, setFileData] = useState<any[]>([]);
-  const [validationErrors, setValidationErrors] = useState<ValidationError[]>([]);
+  const [validationResult, setValidationResult] = useState<BulkProductImportValidationResult | null>(null);
   const [isValidating, setIsValidating] = useState(false);
   const [progress, setProgress] = useState(0);
-  const [summary, setSummary] = useState({ success: 0, failed: 0, total: 0 });
-  const [failedRows, setFailedRows] = useState<any[]>([]);
+  const [summary, setSummary] = useState({
+    success: 0,
+    skippedDuplicates: 0,
+    failed: 0,
+    total: 0
+  });
+  const [failedRows, setFailedRows] = useState<FailedExportRow[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const MAX_ROWS = 1000;
 
   useEffect(() => {
-    if (open) {
-      return CatalogImportService.subscribe(setHistory);
+    if (!open || !activeShopId) {
+      setHistory([]);
+      return;
     }
-  }, [open]);
-
-  const TEMPLATE_HEADERS = [
-    'Product Name',
-    'SKU Code',
-    'Barcode',
-    'Brand',
-    'Category',
-    'Subcategory',
-    'Unit',
-    'Purchase Price',
-    'Selling Price',
-    'GST Rate',
-    'HSN Code',
-    'Opening Stock',
-    'Minimum Stock Alert',
-    'Supplier Name',
-    'Product Description'
-  ];
-
-  const SAMPLE_DATA = [
-    ['Amul Gold Milk 1L', 'DEMO-MILK-001', '8901262010011', 'Amul', 'Dairy Products', 'Milk', 'packet', '58.00', '64.00', '5', '0401', '50', '10', 'Amul Distributor', 'Fresh pasteurized full cream milk'],
-    ['Amul Butter 500g', 'DEMO-BUTTER-002', '8901262020022', 'Amul', 'Dairy Products', 'Butter', 'packet', '260.00', '280.00', '12', '0405', '25', '5', 'Amul Distributor', 'Delicious table butter'],
-    ['Aashirvaad Atta 5kg', 'DEMO-ATTA-003', '8901030542101', 'Aashirvaad', 'Grocery', 'Flour', 'packet', '220.00', '245.00', '0', '1101', '40', '10', 'ITC Ltd', 'Choice chapati atta 5kg pack'],
-    ['Tata Salt 1kg', 'DEMO-SALT-004', '8901440012304', 'Tata', 'Grocery', 'Salt', 'packet', '24.00', '28.00', '0', '2501', '100', '20', 'Tata Consumer', 'Vacuum evaporated iodised salt'],
-    ['Maggi Noodles 70g', 'DEMO-MAGGI-005', '8901058853205', 'Nestle', 'Snacks', 'Noodles', 'packet', '12.00', '14.00', '18', '1902', '150', '30', 'Nestle India', '2-minute instant masala noodles']
-  ];
+    return CatalogImportService.subscribe(setHistory, { shopId: activeShopId });
+  }, [open, activeShopId]);
 
   const downloadTemplate = (format: 'xlsx' | 'csv') => {
-    const ws = XLSX.utils.aoa_to_sheet([TEMPLATE_HEADERS, ...SAMPLE_DATA]);
+    if (format === 'xlsx') {
+      const wb = buildSampleTemplateWorkbook();
+      XLSX.writeFile(wb, 'product_import_template.xlsx');
+      return;
+    }
+
+    const ws = XLSX.utils.aoa_to_sheet([[...EXPECTED_TEMPLATE_HEADERS], ...SAMPLE_TEMPLATE_ROWS]);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Template');
-    
-    if (format === 'xlsx') {
-      XLSX.writeFile(wb, 'product_import_template.xlsx');
-    } else {
-      XLSX.writeFile(wb, 'product_import_template.csv');
-    }
+    XLSX.writeFile(wb, 'product_import_template.csv');
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
+    if (!activeShopId) {
+      toast.error('Active shop context is not ready yet. Please wait and try again.');
+      return;
+    }
+
+    setIsValidating(true);
     const reader = new FileReader();
     reader.onload = (event) => {
       try {
         const data = event.target?.result;
         const wb = XLSX.read(data, { type: 'array' });
-        const wsname = wb.SheetNames[0];
-        const ws = wb.Sheets[wsname];
-        const rawData = XLSX.utils.sheet_to_json(ws, { defval: '' });
-        
-        if (rawData.length === 0) {
-          toast.error('The uploaded file is empty.');
+
+        const result = parseAndValidateProductWorkbook(wb, {
+          shopId: activeShopId,
+          existingProducts,
+          suppliers,
+          maxRows: MAX_ROWS
+        });
+
+        if (result.schemaError) {
+          toast.error(result.schemaError);
+          setIsValidating(false);
+          if (fileInputRef.current) fileInputRef.current.value = '';
           return;
         }
 
-        if (rawData.length > MAX_ROWS) {
-          toast.error(`File too large. Maximum ${MAX_ROWS} rows allowed.`);
+        if (result.totalDataRows === 0) {
+          toast.error(`No product rows found in worksheet "${result.sheetName}".`);
+          setIsValidating(false);
+          if (fileInputRef.current) fileInputRef.current.value = '';
           return;
         }
 
-        processFileData(rawData, file.name);
+        setFileName(file.name);
+        setValidationResult(result);
+        setStep('preview');
       } catch (err) {
-        toast.error('Failed to parse file. Please ensure it is a valid Excel or CSV file.');
+        console.error('Excel/CSV parse error:', err);
+        toast.error('Failed to parse file. Please ensure it is a valid Excel (.xlsx) or CSV (.csv) file.');
+      } finally {
+        setIsValidating(false);
       }
+    };
+    reader.onerror = () => {
+      setIsValidating(false);
+      toast.error('Could not read the selected file.');
     };
     reader.readAsArrayBuffer(file);
   };
 
-  const processFileData = async (rawRows: any[], nameOfFile: string) => {
-    setIsValidating(true);
-    setFileName(nameOfFile);
-    setStep('preview');
-    
-    const errors: ValidationError[] = [];
-    const validRows: any[] = [];
-    const existingSkus = new Set(existingProducts.map(p => p.sku.toLowerCase()));
-    const existingNames = new Set(existingProducts.map(p => p.name.toLowerCase().trim()));
-
-    rawRows.forEach((row, index) => {
-      const rowErrors: string[] = [];
-      const rowNum = index + 2; // +1 for 0-index, +1 for header row
-
-      // Map spreadsheet columns to our fields
-      const name = String(row['Product Name'] || '').trim();
-      const size = String(row['Size'] || '').trim();
-      const category = String(row['Category'] || '').trim();
-      const uom = String(row['Unit'] || '').trim();
-      const sku = String(row['SKU Code'] || '').trim();
-
-      if (!name) rowErrors.push('Product Name is required');
-      if (!category) rowErrors.push('Category is required');
-      if (!uom) rowErrors.push('Unit (UOM) is required');
-
-      // Check for duplicates in existing catalog
-      if (name && existingNames.has(name.toLowerCase())) {
-        rowErrors.push(`Duplicate Name: "${name}" already exists in catalog`);
-      }
-      if (sku && existingSkus.has(sku.toLowerCase())) {
-        rowErrors.push(`Duplicate Material: "${sku}" already exists in catalog`);
-      }
-
-      // Check for duplicates within the file itself
-      const currentNamesInFile = rawRows.slice(0, index).map(r => String(r['Product Name'] || '').trim().toLowerCase());
-      if (name && currentNamesInFile.includes(name.toLowerCase())) {
-        rowErrors.push(`Duplicate row: "${name}" appears multiple times in file`);
-      }
-
-      if (rowErrors.length > 0) {
-        errors.push({ row: rowNum, errors: rowErrors });
-      }
-    });
-
-    setValidationErrors(errors);
-    setFileData(rawRows);
-    setIsValidating(false);
-  };
-
   const handleImport = async () => {
-    setStep('importing');
-    setProgress(0);
-    
-    const productsToAdd: Omit<Product, 'id'>[] = [];
-    const errorRows: any[] = [];
-    let successCount = 0;
-
-    // Filter out rows with validation errors for the final import
-    const errorRowIndices = new Set(validationErrors.map(e => e.row));
-
-    const rowsToProcess = fileData.filter((_, idx) => !errorRowIndices.has(idx + 2));
-
-    for (let i = 0; i < rowsToProcess.length; i++) {
-        const row = rowsToProcess[i];
-        
-        // Auto SKU generation if empty
-        let sku = String(row['SKU Code'] || '').trim();
-        if (!sku) {
-            const name = String(row['Product Name'] || '').trim();
-            sku = `AUTO-${name.substring(0, 3).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
-        }
-
-        // Auto category mapping / normalization
-        const rawCategory = String(row['Category'] || '').trim();
-        const category = rawCategory.charAt(0).toUpperCase() + rawCategory.slice(1).toLowerCase();
-
-        const purchasePrice = Number(row['Purchase Price']) || Number(row['Unit Price']) || 0;
-        const sellingPrice = Number(row['Selling Price']) || purchasePrice * 1.15;
-        const gstRate = Number(row['GST Rate']) || 5;
-        const openingStock = Number(row['Opening Stock']) || 0;
-        const minStock = Number(row['Minimum Stock Alert']) || 10;
-
-        productsToAdd.push({
-            name: String(row['Product Name'] || '').trim(),
-            sku: sku,
-            barcode: String(row['Barcode'] || '').trim(),
-            brand: String(row['Brand'] || '').trim(),
-            category: category,
-            subcategory: String(row['Subcategory'] || '').trim(),
-            uom: String(row['Unit'] || '').trim(),
-            purchasePrice: purchasePrice,
-            sellingPrice: sellingPrice,
-            unitPrice: sellingPrice,
-            gstPercent: gstRate,
-            hsnCode: String(row['HSN Code'] || '').trim(),
-            minStockLevel: minStock,
-            openingStock: openingStock,
-            supplierName: String(row['Supplier Name'] || '').trim(),
-            description: String(row['Product Description'] || '').trim(),
-            status: 'ACTIVE'
-        });
-
-        // Batch add in chunks of 50 to show progress
-        if (productsToAdd.length >= 50 || i === rowsToProcess.length - 1) {
-            try {
-                await ProductService.batchAdd(productsToAdd);
-                successCount += productsToAdd.length;
-                productsToAdd.length = 0;
-            } catch (err) {
-                console.error('Batch import chunk failed', err);
-                errorRows.push(...productsToAdd);
-                productsToAdd.length = 0;
-            }
-        }
-        
-        setProgress(Math.round(((i + 1) / rowsToProcess.length) * 100));
+    if (!validationResult || !activeShopId) {
+      toast.error('Active shop context or parsed rows are missing.');
+      return;
     }
 
+    if (validationResult.validRows.length === 0) {
+      toast.error('There are no valid rows to import.');
+      return;
+    }
+
+    setStep('importing');
+    setProgress(0);
+
+    const effectiveUser = {
+      uid: currentUser?.uid || profile?.uid || user?.uid || 'system',
+      name: currentUser?.name || profile?.name || user?.displayName || 'System User'
+    };
+    const importBatchId = `IMP-${Date.now().toString(36).toUpperCase()}`;
+
+    const initialValidationFailures: FailedExportRow[] = validationResult.rowErrors.map((err) => ({
+      row: err.row,
+      productName: err.productName,
+      sku: err.sku,
+      errors: err.errors,
+      stage: 'VALIDATION'
+    }));
+
+    const runtimeFailures: FailedExportRow[] = [];
+    let successCount = 0;
+    let skippedDuplicateCount = 0;
+
+    // Plan Firestore commit batches with <= 400 operations per batch (accounting for product + stock + movement)
+    const plannedBatches = planProductImportBatches<ParsedProductImportRow>(validationResult.validRows, 400);
+    let processedCount = 0;
+
+    for (const batchRows of plannedBatches) {
+      const productsPayload = batchRows.map((r) => r.product);
+      try {
+        const res = await ProductService.batchAdd(productsPayload, {
+          shopId: activeShopId,
+          user: effectiveUser,
+          importBatchId
+        });
+
+        successCount += res.insertedCount;
+        skippedDuplicateCount += res.skippedDuplicateCount;
+
+        for (const failed of res.failedItems) {
+          const matchingRow = batchRows.find(
+            (r) => r.product.sku === failed.product.sku && r.product.name === failed.product.name
+          );
+          runtimeFailures.push({
+            row: matchingRow?.rowNumber || 0,
+            productName: failed.product.name || '(Unknown)',
+            sku: failed.product.sku || '',
+            errors: [failed.error || 'Firestore write failed'],
+            stage: 'WRITE_ERROR'
+          });
+        }
+      } catch (err: any) {
+        console.error('Batch import chunk failed:', err);
+        const reason = err?.message || 'Batch commit failed';
+        for (const row of batchRows) {
+          runtimeFailures.push({
+            row: row.rowNumber,
+            productName: row.product.name,
+            sku: row.product.sku,
+            errors: [reason],
+            stage: 'WRITE_ERROR'
+          });
+        }
+      }
+
+      processedCount += batchRows.length;
+      setProgress(Math.round((processedCount / validationResult.validRows.length) * 100));
+    }
+
+    const combinedFailed = [...initialValidationFailures, ...runtimeFailures];
+    const totalFailed = combinedFailed.length;
+
     setSummary({
-        success: successCount,
-        failed: errorRows.length + validationErrors.length,
-        total: fileData.length
+      success: successCount,
+      skippedDuplicates: skippedDuplicateCount,
+      failed: totalFailed,
+      total: validationResult.totalDataRows
     });
+    setFailedRows(combinedFailed);
 
-    await CatalogImportService.add({
-        userId: currentUser?.uid || 'anonymous',
-        userName: currentUser?.name || 'System User',
-        fileName: fileName,
-        totalRows: fileData.length,
-        successCount: successCount,
-        failedCount: errorRows.length + validationErrors.length,
-        status: 'COMPLETED'
-    });
+    try {
+      await CatalogImportService.add({
+        shopId: activeShopId,
+        importBatchId,
+        sheetName: validationResult.sheetName,
+        userId: effectiveUser.uid,
+        userName: effectiveUser.name,
+        fileName,
+        totalRows: validationResult.totalDataRows,
+        successCount,
+        skippedDuplicateCount,
+        failedCount: totalFailed,
+        status: successCount > 0 ? (totalFailed > 0 ? 'PARTIAL' : 'COMPLETED') : 'FAILED'
+      });
+    } catch (logErr) {
+      console.error('Failed to record catalog import audit log:', logErr);
+    }
 
-    setFailedRows([...errorRows, ...validationErrors]);
+    if (successCount > 0) {
+      toast.success(`Imported ${successCount} product(s) successfully.`);
+    } else if (skippedDuplicateCount > 0 && totalFailed === 0) {
+      toast.info(`Skipped ${skippedDuplicateCount} product(s) that already exist in catalog.`);
+    } else {
+      toast.error('No products were imported. Review the error summary.');
+    }
+
     setStep('summary');
   };
 
   const reset = () => {
     setStep('upload');
-    setFileData([]);
-    setValidationErrors([]);
+    setFileName('');
+    setValidationResult(null);
     setProgress(0);
     setFailedRows([]);
+    setSummary({ success: 0, skippedDuplicates: 0, failed: 0, total: 0 });
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
   const exportFailedRows = () => {
-    if (validationErrors.length === 0) return;
-    
-    const ws = XLSX.utils.json_to_sheet(validationErrors.map(e => ({
-        Row: e.row,
-        Errors: e.errors.join(', ')
-    })));
+    if (failedRows.length === 0) return;
+
+    const ws = XLSX.utils.json_to_sheet(
+      failedRows.map((e) => ({
+        'Excel Row': e.row || '-',
+        'Product Name': e.productName,
+        'SKU Code': e.sku,
+        'Stage': e.stage,
+        'Errors': e.errors.join('; ')
+      }))
+    );
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Failed Rows');
     XLSX.writeFile(wb, 'import_errors.xlsx');
   };
 
+  const previewRows = validationResult
+    ? [
+        ...validationResult.rowErrors.map((err) => ({
+          row: err.row,
+          productName: err.productName,
+          sku: err.sku,
+          category: '-',
+          openingStock: '-',
+          supplierNote: '',
+          errors: err.errors
+        })),
+        ...validationResult.validRows.map((r) => ({
+          row: r.rowNumber,
+          productName: r.product.name,
+          sku: r.product.sku,
+          category: r.product.category,
+          openingStock: `${r.openingStock} ${r.product.uom}`,
+          supplierNote:
+            r.supplierMatchStatus === 'MATCHED'
+              ? `Linked: ${r.product.supplierName}`
+              : r.supplierMatchStatus === 'UNMATCHED'
+                ? `Unmatched supplier: ${r.rawSupplierName}`
+                : '',
+          errors: [] as string[]
+        }))
+      ].sort((a, b) => a.row - b.row)
+    : [];
+
   return (
-    <Dialog open={open} onOpenChange={(val) => {
+    <Dialog
+      open={open}
+      onOpenChange={(val) => {
         if (step === 'importing') return;
         onOpenChange(val);
         if (!val) setTimeout(reset, 300);
-    }}>
+      }}
+    >
       <DialogContent className={step === 'preview' ? 'max-w-4xl max-h-[90vh]' : 'max-w-lg'}>
         <DialogHeader>
           <div className="flex justify-between items-center pr-8">
@@ -313,9 +357,9 @@ export function BulkUploadDialog({ open, onOpenChange, existingProducts, current
               {step === 'history' && 'Import History'}
             </DialogTitle>
             {step !== 'importing' && (
-              <Button 
-                variant="ghost" 
-                size="sm" 
+              <Button
+                variant="ghost"
+                size="sm"
                 onClick={() => setStep(step === 'history' ? 'upload' : 'history')}
                 className="text-xs font-mono"
               >
@@ -329,11 +373,11 @@ export function BulkUploadDialog({ open, onOpenChange, existingProducts, current
           <div className="space-y-4 py-4 min-h-[400px] flex flex-col">
             <div className="relative">
               <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-slate-400" />
-              <Input 
-                placeholder="Search history by file name..." 
+              <Input
+                placeholder="Search history by file name..."
                 className="pl-9 h-9"
                 value={historySearch}
-                onChange={e => setHistorySearch(e.target.value)}
+                onChange={(e) => setHistorySearch(e.target.value)}
               />
             </div>
             <div className="border border-slate-200 rounded-lg overflow-hidden flex-1 overflow-y-auto">
@@ -347,45 +391,53 @@ export function BulkUploadDialog({ open, onOpenChange, existingProducts, current
                 </TableHeader>
                 <TableBody>
                   {history
-                    .filter(h => h.fileName?.toLowerCase().includes(historySearch.toLowerCase()))
-                    .sort((a,b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+                    .filter((h) => h.fileName?.toLowerCase().includes(historySearch.toLowerCase()))
+                    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
                     .map((h, idx) => (
-                    <TableRow key={idx}>
-                      <TableCell className="font-medium text-xs truncate max-w-[150px]">{h.fileName}</TableCell>
-                      <TableCell className="text-[10px] text-slate-500">{formatDateIndian(h.createdAt, true)}</TableCell>
-                      <TableCell className="text-right font-mono text-xs">
-                        <span className="text-green-600 font-bold">{h.successCount}</span>/{h.totalRows}
-                      </TableCell>
-                    </TableRow>
-                  ))}
+                      <TableRow key={h.id || idx}>
+                        <TableCell className="font-medium text-xs truncate max-w-[150px]">{h.fileName}</TableCell>
+                        <TableCell className="text-[10px] text-slate-500">{formatDateIndian(h.createdAt, true)}</TableCell>
+                        <TableCell className="text-right font-mono text-xs">
+                          <span className="text-green-600 font-bold">{h.successCount}</span>/{h.totalRows}
+                        </TableCell>
+                      </TableRow>
+                    ))}
                   {history.length === 0 && (
                     <TableRow>
-                      <TableCell colSpan={3} className="h-32 text-center text-slate-400 italic">No history found</TableCell>
+                      <TableCell colSpan={3} className="h-32 text-center text-slate-400 italic">
+                        No history found
+                      </TableCell>
                     </TableRow>
                   )}
                 </TableBody>
               </Table>
             </div>
             <DialogFooter>
-              <Button variant="outline" onClick={() => setStep('upload')} className="w-full">Back to Upload</Button>
+              <Button variant="outline" onClick={() => setStep('upload')} className="w-full">
+                Back to Upload
+              </Button>
             </DialogFooter>
           </div>
         )}
 
         {step === 'upload' && (
           <div className="space-y-6 py-4">
-            <div className="flex flex-col items-center justify-center border-2 border-dashed border-slate-200 rounded-xl p-10 bg-slate-50 hover:bg-slate-100 transition-colors cursor-pointer group"
-                 onClick={() => fileInputRef.current?.click()}>
+            <div
+              className="flex flex-col items-center justify-center border-2 border-dashed border-slate-200 rounded-xl p-10 bg-slate-50 hover:bg-slate-100 transition-colors cursor-pointer group"
+              onClick={() => !isValidating && fileInputRef.current?.click()}
+            >
               <div className="bg-white p-4 rounded-full shadow-sm mb-4 group-hover:scale-110 transition-transform">
                 <Upload className="w-8 h-8 text-orange-600" />
               </div>
-              <p className="text-sm font-medium text-slate-700">Click to upload or drag and drop</p>
+              <p className="text-sm font-medium text-slate-700">
+                {isValidating ? 'Validating workbook...' : 'Click to upload or drag and drop'}
+              </p>
               <p className="text-xs text-slate-500 mt-1">Excel (.xlsx) or CSV (.csv) up to 10MB</p>
-              <input 
-                type="file" 
-                ref={fileInputRef} 
-                className="hidden" 
-                accept=".xlsx,.xls,.csv" 
+              <input
+                type="file"
+                ref={fileInputRef}
+                className="hidden"
+                accept=".xlsx,.xls,.csv"
                 onChange={handleFileUpload}
               />
             </div>
@@ -394,7 +446,7 @@ export function BulkUploadDialog({ open, onOpenChange, existingProducts, current
               <h4 className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Useful Resources</h4>
               <div className="grid grid-cols-2 gap-3">
                 <Button variant="outline" className="justify-start gap-2 h-12" onClick={() => downloadTemplate('xlsx')}>
-                  <Download className="w-4 h-4" /> 
+                  <Download className="w-4 h-4" />
                   <div className="text-left">
                     <div className="text-sm">Excel Template</div>
                     <div className="text-[10px] text-slate-500">.xlsx format</div>
@@ -411,61 +463,92 @@ export function BulkUploadDialog({ open, onOpenChange, existingProducts, current
             </div>
 
             <div className="rounded-lg bg-orange-50 p-4 border border-orange-100">
-                <div className="flex gap-3">
-                    <AlertCircle className="w-5 h-5 text-orange-600 shrink-0" />
-                    <div className="text-xs text-orange-800 leading-relaxed">
-                        <span className="font-bold">Important labels:</span> Ensure your file headers match the template exactly. Duplicate Names will be flagged during validation.
-                    </div>
+              <div className="flex gap-3">
+                <AlertCircle className="w-5 h-5 text-orange-600 shrink-0" />
+                <div className="text-xs text-orange-800 leading-relaxed">
+                  <span className="font-bold">Template rules:</span> Multi-sheet workbooks automatically load the{' '}
+                  <span className="font-semibold">Template</span> sheet and skip instruction sheets like{' '}
+                  <span className="font-semibold">Read Me</span>. Duplicate Product Name, SKU Code, or Barcode rows are rejected without overwriting existing products.
                 </div>
+              </div>
             </div>
           </div>
         )}
 
-        {step === 'preview' && (
+        {step === 'preview' && validationResult && (
           <div className="space-y-4 py-4 min-h-[400px] flex flex-col">
-            <div className="flex justify-between items-center">
-                <div className="flex gap-4">
-                    <div className="bg-slate-100 px-3 py-1 rounded-full text-xs font-medium text-slate-600 border border-slate-200">
-                        Total Rows: {fileData.length}
-                    </div>
-                    <div className="bg-red-100 px-3 py-1 rounded-full text-xs font-medium text-red-600 border border-red-200">
-                        Errors: {validationErrors.length}
-                    </div>
+            <div className="flex flex-wrap justify-between items-center gap-2">
+              <div className="flex flex-wrap gap-2">
+                <div className="bg-slate-100 px-3 py-1 rounded-full text-xs font-medium text-slate-700 border border-slate-200">
+                  Sheet: {validationResult.sheetName} (Header row #{validationResult.headerRowNumber})
                 </div>
-                {validationErrors.length > 0 && (
-                    <Button variant="outline" size="sm" className="h-8 gap-2 text-red-600 border-red-200" onClick={() => setValidationErrors([])}>
-                        <Trash2 className="w-3.5 h-3.5" /> Clear All Errors
-                    </Button>
+                <div className="bg-slate-100 px-3 py-1 rounded-full text-xs font-medium text-slate-600 border border-slate-200">
+                  Data Rows: {validationResult.totalDataRows}
+                </div>
+                <div className="bg-green-100 px-3 py-1 rounded-full text-xs font-medium text-green-700 border border-green-200">
+                  Ready to Import: {validationResult.validRows.length}
+                </div>
+                <div className="bg-red-100 px-3 py-1 rounded-full text-xs font-medium text-red-600 border border-red-200">
+                  Errors: {validationResult.rowErrors.length}
+                </div>
+                {validationResult.skippedBlankRows > 0 && (
+                  <div className="bg-slate-100 px-3 py-1 rounded-full text-xs font-medium text-slate-500 border border-slate-200">
+                    Blank Skipped: {validationResult.skippedBlankRows}
+                  </div>
                 )}
+              </div>
             </div>
 
-            <div className="border border-slate-200 rounded-lg overflow-hidden flex-1 max-h-[400px] overflow-y-auto">
+            {validationResult.unmatchedSuppliers.length > 0 && (
+              <div className="rounded-lg bg-amber-50 p-3 border border-amber-200 flex gap-2.5 items-start">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div className="text-xs text-amber-900">
+                  <span className="font-semibold">Unmatched supplier names detected:</span>{' '}
+                  {validationResult.unmatchedSuppliers
+                    .map((s) => `${s.supplierName} (rows ${s.rowNumbers.slice(0, 5).join(', ')}${s.rowNumbers.length > 5 ? '...' : ''})`)
+                    .join('; ')}
+                  . These products will still import cleanly with Supplier Name text, and no broken supplier records will be created.
+                </div>
+              </div>
+            )}
+
+            <div className="border border-slate-200 rounded-lg overflow-hidden flex-1 max-h-[380px] overflow-y-auto">
               <Table>
                 <TableHeader className="bg-slate-50 sticky top-0 z-10">
                   <TableRow>
                     <TableHead className="w-16">Row</TableHead>
-                    <TableHead>Status</TableHead>
+                    <TableHead className="w-16">Status</TableHead>
                     <TableHead>Product Name</TableHead>
-                    <TableHead>Errors</TableHead>
+                    <TableHead>SKU</TableHead>
+                    <TableHead>Stock</TableHead>
+                    <TableHead>Details / Errors</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {fileData.map((row, idx) => {
-                    const rowNum = idx + 2;
-                    const error = validationErrors.find(e => e.row === rowNum);
+                  {previewRows.map((row, idx) => {
+                    const hasErr = row.errors.length > 0;
                     return (
-                      <TableRow key={idx} className={error ? 'bg-red-50/50' : ''}>
-                        <TableCell className="text-xs text-slate-500">#{rowNum}</TableCell>
+                      <TableRow key={`${row.row}-${idx}`} className={hasErr ? 'bg-red-50/50' : ''}>
+                        <TableCell className="text-xs text-slate-500">#{row.row}</TableCell>
                         <TableCell>
-                          {error ? (
+                          {hasErr ? (
                             <AlertCircle className="w-4 h-4 text-red-500" />
                           ) : (
                             <CheckCircle2 className="w-4 h-4 text-green-500" />
                           )}
                         </TableCell>
-                        <TableCell className="font-medium text-xs">{row['Product Name']}</TableCell>
-                        <TableCell className="text-[10px] text-red-600">
-                          {error?.errors.join('; ')}
+                        <TableCell className="font-medium text-xs">{row.productName}</TableCell>
+                        <TableCell className="text-xs font-mono text-slate-600">{row.sku || 'AUTO'}</TableCell>
+                        <TableCell className="text-xs text-slate-600">{row.openingStock}</TableCell>
+                        <TableCell className="text-[11px]">
+                          {hasErr ? (
+                            <span className="text-red-600">{row.errors.join('; ')}</span>
+                          ) : (
+                            <span className="text-slate-500">
+                              {row.category}
+                              {row.supplierNote ? ` • ${row.supplierNote}` : ''}
+                            </span>
+                          )}
                         </TableCell>
                       </TableRow>
                     );
@@ -475,16 +558,17 @@ export function BulkUploadDialog({ open, onOpenChange, existingProducts, current
             </div>
 
             <DialogFooter className="pt-4 border-t border-slate-100">
-              <Button variant="outline" onClick={reset}>Cancel & Restart</Button>
-              <Button 
-                onClick={handleImport} 
-                disabled={fileData.length === 0 || validationErrors.length === fileData.length}
+              <Button variant="outline" onClick={reset}>
+                Cancel & Restart
+              </Button>
+              <Button
+                onClick={handleImport}
+                disabled={validationResult.validRows.length === 0}
                 className="bg-orange-600 hover:bg-orange-700"
               >
-                {validationErrors.length > 0 
-                    ? `Import ${fileData.length - validationErrors.length} Valid Rows` 
-                    : 'Confirm & Import All'
-                }
+                {validationResult.rowErrors.length > 0
+                  ? `Import ${validationResult.validRows.length} Valid Rows`
+                  : `Confirm & Import ${validationResult.validRows.length} Products`}
               </Button>
             </DialogFooter>
           </div>
@@ -500,48 +584,68 @@ export function BulkUploadDialog({ open, onOpenChange, existingProducts, current
               </div>
             </div>
             <p className="text-sm text-slate-600 animate-pulse italic">
-                Processing data and updating catalog...
+              Creating catalog products and initializing main store stock...
             </p>
           </div>
         )}
 
         {step === 'summary' && (
           <div className="space-y-6 py-4">
-            <div className="flex flex-col items-center py-6">
-                <div className="bg-green-100 p-3 rounded-full mb-4">
-                    <CheckCircle2 className="w-8 h-8 text-green-600" />
-                </div>
-                <h3 className="text-lg font-bold text-slate-900">Import Process Finished</h3>
-                <p className="text-sm text-slate-500">Your master catalog has been updated.</p>
+            <div className="flex flex-col items-center py-4">
+              <div className={`p-3 rounded-full mb-4 ${summary.success > 0 ? 'bg-green-100' : 'bg-red-100'}`}>
+                {summary.success > 0 ? (
+                  <CheckCircle2 className="w-8 h-8 text-green-600" />
+                ) : (
+                  <AlertCircle className="w-8 h-8 text-red-600" />
+                )}
+              </div>
+              <h3 className="text-lg font-bold text-slate-900">Import Process Finished</h3>
+              <p className="text-sm text-slate-500">
+                {summary.success > 0
+                  ? 'Catalog and opening inventory stock have been updated.'
+                  : 'No new products were inserted.'}
+              </p>
             </div>
 
-            <div className="grid grid-cols-3 gap-4 border border-slate-100 rounded-xl p-4 bg-slate-50/50">
-                <div className="text-center">
-                    <div className="text-2xl font-bold text-slate-900">{summary.total}</div>
-                    <div className="text-[10px] uppercase tracking-wider text-slate-500">Total Rows</div>
-                </div>
-                <div className="text-center border-x border-slate-200">
-                    <div className="text-2xl font-bold text-green-600">{summary.success}</div>
-                    <div className="text-[10px] uppercase tracking-wider text-slate-500">Success</div>
-                </div>
-                <div className="text-center">
-                    <div className="text-2xl font-bold text-red-600">{summary.failed}</div>
-                    <div className="text-[10px] uppercase tracking-wider text-slate-500">Failed</div>
-                </div>
+            <div className="grid grid-cols-4 gap-3 border border-slate-100 rounded-xl p-4 bg-slate-50/50">
+              <div className="text-center">
+                <div className="text-xl font-bold text-slate-900">{summary.total}</div>
+                <div className="text-[10px] uppercase tracking-wider text-slate-500">Total</div>
+              </div>
+              <div className="text-center border-x border-slate-200">
+                <div className="text-xl font-bold text-green-600">{summary.success}</div>
+                <div className="text-[10px] uppercase tracking-wider text-slate-500">Imported</div>
+              </div>
+              <div className="text-center border-r border-slate-200">
+                <div className="text-xl font-bold text-amber-600">{summary.skippedDuplicates}</div>
+                <div className="text-[10px] uppercase tracking-wider text-slate-500">Skipped</div>
+              </div>
+              <div className="text-center">
+                <div className="text-xl font-bold text-red-600">{summary.failed}</div>
+                <div className="text-[10px] uppercase tracking-wider text-slate-500">Failed</div>
+              </div>
             </div>
 
             <div className="flex justify-between items-center bg-white p-3 border border-slate-200 rounded-lg">
-                <div className="flex items-center gap-2">
-                    <div className="w-2 h-2 rounded-full bg-red-400" />
-                    <span className="text-xs font-medium text-slate-700">Need to fix failed rows?</span>
-                </div>
-                <Button variant="ghost" size="sm" className="h-7 text-xs gap-1 text-orange-600" onClick={exportFailedRows} disabled={summary.failed === 0}>
-                    <Download className="w-3 h-3" /> Export Logs
-                </Button>
+              <div className="flex items-center gap-2">
+                <div className="w-2 h-2 rounded-full bg-red-400" />
+                <span className="text-xs font-medium text-slate-700">Need to review or fix failed rows?</span>
+              </div>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-7 text-xs gap-1 text-orange-600"
+                onClick={exportFailedRows}
+                disabled={failedRows.length === 0}
+              >
+                <Download className="w-3 h-3" /> Export Logs
+              </Button>
             </div>
 
             <DialogFooter>
-              <Button onClick={() => onOpenChange(false)} className="w-full">Done, Close Window</Button>
+              <Button onClick={() => onOpenChange(false)} className="w-full">
+                Done, Close Window
+              </Button>
             </DialogFooter>
           </div>
         )}

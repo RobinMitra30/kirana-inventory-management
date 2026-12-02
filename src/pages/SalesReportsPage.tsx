@@ -16,7 +16,7 @@ import { formatDateIndian } from "@/utils/dateFormatter";
 
 export default function SalesReportsPage() {
   const { profile, shop } = useAuth();
-  const shopId = shop?.id || profile?.shopId || '';
+  const shopId = profile?.shopId || shop?.shopId || '';
 
   const [invoices, setInvoices] = useState<SalesInvoice[]>([]);
 

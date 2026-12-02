@@ -21,6 +21,7 @@ import {
   FileSpreadsheet,
   Sparkles,
   Receipt,
+  RotateCcw,
 } from 'lucide-react';
 import { useAuth } from '@/lib/auth-context';
 import { cn } from '@/lib/utils';
@@ -37,9 +38,9 @@ const navigation = [
       { name: 'Inventory Dashboard', href: '/inventory/dashboard', icon: BarChart3, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.STORE_KEEPER, UserRole.ACCOUNTANT, UserRole.OWNER, UserRole.STAFF] },
       { name: 'Products Catalog', href: '/products', icon: Package, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.STORE_KEEPER, UserRole.OWNER, UserRole.STAFF] },
       { name: 'Stock Management', href: '/inventory/control', icon: Box, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.STORE_KEEPER, UserRole.SITE_SUPERVISOR, UserRole.OWNER, UserRole.STAFF] },
+      { name: 'Returns', href: '/returns', icon: RotateCcw, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.STORE_KEEPER, UserRole.ACCOUNTANT, UserRole.OWNER, UserRole.STAFF] },
       { name: 'Sales Data Import', href: '/inventory/sales-import', icon: FileSpreadsheet, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.OWNER] },
       { name: 'Reorder Recommendations', href: '/reorder-recommendations', icon: Sparkles, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.OWNER] },
-      { name: 'AI Assistant', href: '/ai-assistant', icon: Sparkles, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.OWNER, UserRole.STAFF] },
       { name: 'Stock Audit & Movements', href: '/inventory/movements', icon: History, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.STORE_KEEPER, UserRole.OWNER] },
     ]
   },

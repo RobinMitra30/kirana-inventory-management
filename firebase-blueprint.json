@@ -413,6 +413,58 @@
         "updatedAt": { "type": "string" }
       },
       "required": ["dcId", "dcNumber", "dcType", "status", "projectId", "projectName", "createdAt", "updatedAt"]
+    },
+    "ReturnToVendor": {
+      "title": "ReturnToVendor",
+      "description": "Purchase return (return goods to supplier) record linked to PO/GRN or manual reference.",
+      "type": "object",
+      "properties": {
+        "shopId": { "type": "string" },
+        "rtvNumber": { "type": "string" },
+        "returnNumber": { "type": "string" },
+        "vendorId": { "type": "string" },
+        "vendorName": { "type": "string" },
+        "supplierId": { "type": "string" },
+        "supplierName": { "type": "string" },
+        "sourceType": { "type": "string", "enum": ["PO", "GRN", "MANUAL"] },
+        "poId": { "type": "string" },
+        "poNumber": { "type": "string" },
+        "grnId": { "type": "string" },
+        "grnNumber": { "type": "string" },
+        "returnDate": { "type": "string" },
+        "reasonCategory": { "type": "string" },
+        "reason": { "type": "string" },
+        "remarks": { "type": "string" },
+        "items": { "type": "array", "items": { "type": "object" } },
+        "totalQuantity": { "type": "number" },
+        "totalReturnValue": { "type": "number" },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED", "COMPLETED", "REJECTED"] },
+        "idempotencyKey": { "type": "string" },
+        "createdAt": { "type": "string" }
+      }
+    },
+    "SalesReturn": {
+      "title": "SalesReturn",
+      "description": "Customer sales return record linked to sales invoice or controlled manual reference.",
+      "type": "object",
+      "properties": {
+        "shopId": { "type": "string" },
+        "returnNumber": { "type": "string" },
+        "sourceType": { "type": "string", "enum": ["INVOICE", "MANUAL"] },
+        "invoiceId": { "type": "string" },
+        "invoiceNumber": { "type": "string" },
+        "customerName": { "type": "string" },
+        "customerMobile": { "type": "string" },
+        "returnDate": { "type": "string" },
+        "reason": { "type": "string" },
+        "condition": { "type": "string", "enum": ["RESELLABLE", "DAMAGED", "OTHER"] },
+        "returnedItems": { "type": "array", "items": { "type": "object" } },
+        "totalRefundAmount": { "type": "number" },
+        "status": { "type": "string", "enum": ["COMPLETED", "APPROVED", "PENDING", "REJECTED", "CANCELLED"] },
+        "refundStatus": { "type": "string", "enum": ["REFUNDED", "CREDIT_NOTE", "ADJUSTED", "PENDING"] },
+        "idempotencyKey": { "type": "string" },
+        "createdAt": { "type": "string" }
+      }
     }
   },
   "firestore": {
@@ -442,6 +494,8 @@
     "/uoms/{uomId}": { "schema": "UOM", "description": "Units of measure." },
     "/material_sizes/{sizeId}": { "schema": "MaterialSize", "description": "Material sizes suggestions." },
     "/deliveryChallans/{dcId}": { "schema": "DeliveryChallan", "description": "Delivery challans for shipment management." },
+    "/returnsToVendor/{rtvId}": { "schema": "ReturnToVendor", "description": "Purchase returns to suppliers." },
+    "/salesReturns/{returnId}": { "schema": "SalesReturn", "description": "Customer sales returns." },
     "/poDeletionAudit/{auditId}": { "schema": "PODeletionAudit", "description": "PO deletion and voiding audit logs." },
     "/dcAuditLogs/{auditId}": { "schema": "DCAuditLog", "description": "Delivery Challan audit logs." },
     "/reservation_audit/{auditId}": { "schema": "ReservationAudit", "description": "Reservation audit logs." }

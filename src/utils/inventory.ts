@@ -348,6 +348,154 @@ export function resolveAuthoritativeStockRecord(
   })[0];
 }
 
+export interface PrecomputedStockLookups {
+  stocksByProductId?: Map<string, Stock[]>;
+  movementsByProductId?: Map<string, StockMovement[]>;
+  pendingPOByProductId?: Map<string, number>;
+  pendingGRNByProductId?: Map<string, number>;
+  reservationsByProductId?: Map<string, Reservation[]>;
+}
+
+export function buildStockCalculationIndex(
+  movements: StockMovement[] = [],
+  pos: PurchaseOrder[] = [],
+  grns: GRN[] = [],
+  stocks: Stock[] = [],
+  reservations: Reservation[] = [],
+  shopId?: string,
+  projectId: string = MAIN_WAREHOUSE_PROJECT_ID,
+  maxMs?: number
+): PrecomputedStockLookups {
+  const isWarehouse = projectId === MAIN_WAREHOUSE_PROJECT_ID || isMainStoreLocation(projectId);
+
+  // 1. Pre-group stocks by productId
+  const stocksByProductId = new Map<string, Stock[]>();
+  const scopedStocks = filterTenantScoped(stocks as any[] || [], shopId) as Stock[];
+  for (let i = 0; i < scopedStocks.length; i++) {
+    const s = scopedStocks[i];
+    const pid = s.productId;
+    if (!pid) continue;
+    let list = stocksByProductId.get(pid);
+    if (!list) {
+      list = [];
+      stocksByProductId.set(pid, list);
+    }
+    list.push(s);
+  }
+
+  // 2. Pre-group movements by productId
+  const movementsByProductId = new Map<string, StockMovement[]>();
+  const scopedMovements = filterTenantScoped(movements as any[] || [], shopId) as StockMovement[];
+  for (let i = 0; i < scopedMovements.length; i++) {
+    const m = scopedMovements[i];
+    const pid = m.productId;
+    if (!pid) continue;
+    if (maxMs !== undefined) {
+      const t = new Date(m.createdAt).getTime();
+      if (!isNaN(t) && t > maxMs) continue;
+    }
+    const mProjectId = (isWarehouse && isMainStoreLocation(m.projectId, (m as any).warehouseId)) ? projectId : m.projectId;
+    const affectsProject =
+      mProjectId === projectId ||
+      m.sourceProjectId === projectId ||
+      m.destinationProjectId === projectId;
+
+    if (!isWarehouse && m.type !== MovementType.WAREHOUSE_TO_SITE && isMainStoreLocation(mProjectId)) {
+      continue;
+    }
+    if (!affectsProject) continue;
+
+    let list = movementsByProductId.get(pid);
+    if (!list) {
+      list = [];
+      movementsByProductId.set(pid, list);
+    }
+    list.push(m);
+  }
+
+  // Pre-sort movements for each product once
+  movementsByProductId.forEach(list => {
+    list.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+  });
+
+  // 3. Pre-aggregate pending PO quantities per product
+  const pendingPOByProductId = new Map<string, number>();
+  const scopedPOs = filterTenantScoped(pos as any[] || [], shopId) as PurchaseOrder[];
+  for (let i = 0; i < scopedPOs.length; i++) {
+    const po = scopedPOs[i];
+    const poMatchesLoc =
+      po.projectId === projectId ||
+      (isWarehouse && isMainStoreLocation(po.projectId, (po as any).warehouseId));
+    if (!poMatchesLoc) continue;
+    if (maxMs !== undefined && new Date(po.createdAt).getTime() > maxMs) continue;
+    if (!OPEN_INCOMING_PO_STATUSES.has(po.status)) continue;
+
+    const items = po.items;
+    if (!items) continue;
+    for (let j = 0; j < items.length; j++) {
+      const item = items[j];
+      const pid = item.productId;
+      if (!pid) continue;
+      const net = Math.max(0, safeNum(item.quantityOrdered) - safeNum(item.quantityReceived));
+      if (net > 0) {
+        pendingPOByProductId.set(pid, (pendingPOByProductId.get(pid) || 0) + net);
+      }
+    }
+  }
+
+  // 4. Pre-aggregate pending GRN quantities per product
+  const pendingGRNByProductId = new Map<string, number>();
+  const scopedGRNs = filterTenantScoped(grns as any[] || [], shopId) as GRN[];
+  for (let i = 0; i < scopedGRNs.length; i++) {
+    const g = scopedGRNs[i];
+    const grnMatchesLoc =
+      g.projectId === projectId ||
+      (isWarehouse && isMainStoreLocation(g.projectId, (g as any).warehouseId));
+    if (!grnMatchesLoc) continue;
+    if (maxMs !== undefined && new Date(g.createdAt).getTime() > maxMs) continue;
+    if (g.status !== 'DRAFT' && g.status !== 'PENDING_APPROVAL') continue;
+
+    const items = g.items;
+    if (!items) continue;
+    for (let j = 0; j < items.length; j++) {
+      const item = items[j];
+      const pid = item.productId;
+      if (!pid) continue;
+      const rec = safeNum(item.receivedQuantity);
+      if (rec > 0) {
+        pendingGRNByProductId.set(pid, (pendingGRNByProductId.get(pid) || 0) + rec);
+      }
+    }
+  }
+
+  // 5. Pre-group reservations
+  const reservationsByProductId = new Map<string, Reservation[]>();
+  const scopedReservations = filterTenantScoped(reservations as any[] || [], shopId) as Reservation[];
+  for (let i = 0; i < scopedReservations.length; i++) {
+    const r = scopedReservations[i];
+    const pid = r.materialId;
+    if (!pid) continue;
+    if (r.projectId !== projectId && !(isWarehouse && isMainStoreLocation(r.projectId))) continue;
+    if (maxMs !== undefined && new Date(r.reservedAt).getTime() > maxMs) continue;
+    if (r.status !== 'Reserved' && r.status !== 'Partially Reserved' && r.status !== 'Pending') continue;
+
+    let list = reservationsByProductId.get(pid);
+    if (!list) {
+      list = [];
+      reservationsByProductId.set(pid, list);
+    }
+    list.push(r);
+  }
+
+  return {
+    stocksByProductId,
+    movementsByProductId,
+    pendingPOByProductId,
+    pendingGRNByProductId,
+    reservationsByProductId
+  };
+}
+
 export function calculateStockForProduct(
   productId: string,
   projectId: string,
@@ -358,13 +506,15 @@ export function calculateStockForProduct(
   standardPrice: number = 0,
   stocks?: Stock[],
   shopId?: string,
-  options?: { minTimestampMs?: number; maxTimestampMs?: number }
+  options?: { minTimestampMs?: number; maxTimestampMs?: number; precomputed?: PrecomputedStockLookups }
 ): StockInfo {
   const isWarehouse = projectId === MAIN_WAREHOUSE_PROJECT_ID || isMainStoreLocation(projectId);
   const maxMs = options?.maxTimestampMs;
   const minMs = options?.minTimestampMs;
 
-  const scopedStocks = filterTenantScoped(stocks as any[] || [], shopId) as Stock[];
+  const scopedStocks = options?.precomputed?.stocksByProductId
+    ? (options.precomputed.stocksByProductId.get(productId) || [])
+    : (filterTenantScoped(stocks as any[] || [], shopId) as Stock[]);
   const stockRecord = resolveAuthoritativeStockRecord(productId, projectId, scopedStocks, shopId);
   const authoritativeStock = stockRecord
     ? safeNum(stockRecord.physicalStock ?? (stockRecord as any).quantity ?? 0)
@@ -378,26 +528,27 @@ export function calculateStockForProduct(
     return m.projectId;
   };
 
-  const scopedMovements = filterTenantScoped(movements as any[] || [], shopId) as StockMovement[];
-  const pm = scopedMovements
-    .filter(m => {
-      if (m.productId !== productId) return false;
-      if (maxMs !== undefined) {
-        const t = new Date(m.createdAt).getTime();
-        if (!isNaN(t) && t > maxMs) return false;
-      }
-      const mProjectId = normalizeMovementProject(m);
-      const affectsProject =
-        mProjectId === projectId ||
-        m.sourceProjectId === projectId ||
-        m.destinationProjectId === projectId;
+  const pm = options?.precomputed?.movementsByProductId
+    ? (options.precomputed.movementsByProductId.get(productId) || [])
+    : (filterTenantScoped(movements as any[] || [], shopId) as StockMovement[])
+        .filter(m => {
+          if (m.productId !== productId) return false;
+          if (maxMs !== undefined) {
+            const t = new Date(m.createdAt).getTime();
+            if (!isNaN(t) && t > maxMs) return false;
+          }
+          const mProjectId = normalizeMovementProject(m);
+          const affectsProject =
+            mProjectId === projectId ||
+            m.sourceProjectId === projectId ||
+            m.destinationProjectId === projectId;
 
-      if (!isWarehouse && m.type !== MovementType.WAREHOUSE_TO_SITE && isMainStoreLocation(mProjectId)) {
-        return false;
-      }
-      return affectsProject;
-    })
-    .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+          if (!isWarehouse && m.type !== MovementType.WAREHOUSE_TO_SITE && isMainStoreLocation(mProjectId)) {
+            return false;
+          }
+          return affectsProject;
+        })
+        .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
 
   let ledgerStock = 0;
   let issuedStock = 0;
@@ -521,13 +672,14 @@ export function calculateStockForProduct(
   const inventoryValue = safeNum(currentStock * finalUnitCost);
 
   // Reserved Stock (reconcile reservation collection + stock doc field)
-  const scopedReservations = filterTenantScoped(reservations as any[] || [], shopId) as Reservation[];
-  const projReservations = scopedReservations.filter(r => {
-    if (r.materialId !== productId) return false;
-    if (r.projectId !== projectId && !(isWarehouse && isMainStoreLocation(r.projectId))) return false;
-    if (maxMs !== undefined && new Date(r.reservedAt).getTime() > maxMs) return false;
-    return r.status === 'Reserved' || r.status === 'Partially Reserved' || r.status === 'Pending';
-  });
+  const projReservations = options?.precomputed?.reservationsByProductId
+    ? (options.precomputed.reservationsByProductId.get(productId) || [])
+    : (filterTenantScoped(reservations as any[] || [], shopId) as Reservation[]).filter(r => {
+        if (r.materialId !== productId) return false;
+        if (r.projectId !== projectId && !(isWarehouse && isMainStoreLocation(r.projectId))) return false;
+        if (maxMs !== undefined && new Date(r.reservedAt).getTime() > maxMs) return false;
+        return r.status === 'Reserved' || r.status === 'Partially Reserved' || r.status === 'Pending';
+      });
   const docReserved = stockRecord ? safeNum(stockRecord.reservedStock ?? (stockRecord as any).reservedQuantity ?? 0) : 0;
   const projReserved = projReservations.reduce((acc, r) => acc + safeNum(r.reservedQty), 0);
   const reservedStock = Math.max(docReserved, projReserved);
@@ -536,41 +688,50 @@ export function calculateStockForProduct(
   const availableStock = Math.max(0, currentStock - reservedStock);
 
   // Pending PO Qty (strictly reported as incomingQuantity, never added to currentStock)
-  const scopedPOs = filterTenantScoped(pos as any[] || [], shopId) as PurchaseOrder[];
-  const pendingPOs = scopedPOs.filter(po => {
-    const poMatchesLoc =
-      po.projectId === projectId ||
-      (isWarehouse && isMainStoreLocation(po.projectId, (po as any).warehouseId));
-    if (!poMatchesLoc) return false;
-    if (maxMs !== undefined && new Date(po.createdAt).getTime() > maxMs) return false;
-    return OPEN_INCOMING_PO_STATUSES.has(po.status);
-  });
-
   let pendingPOQty = 0;
-  pendingPOs.forEach(po => {
-    const item = po.items?.find(i => i.productId === productId);
-    if (item) {
-      pendingPOQty += Math.max(0, safeNum(item.quantityOrdered) - safeNum(item.quantityReceived));
-    }
-  });
+  if (options?.precomputed?.pendingPOByProductId) {
+    pendingPOQty = options.precomputed.pendingPOByProductId.get(productId) || 0;
+  } else {
+    const scopedPOs = filterTenantScoped(pos as any[] || [], shopId) as PurchaseOrder[];
+    const pendingPOs = scopedPOs.filter(po => {
+      const poMatchesLoc =
+        po.projectId === projectId ||
+        (isWarehouse && isMainStoreLocation(po.projectId, (po as any).warehouseId));
+      if (!poMatchesLoc) return false;
+      if (maxMs !== undefined && new Date(po.createdAt).getTime() > maxMs) return false;
+      return OPEN_INCOMING_PO_STATUSES.has(po.status);
+    });
+
+    pendingPOs.forEach(po => {
+      const item = po.items?.find(i => i.productId === productId);
+      if (item) {
+        pendingPOQty += Math.max(0, safeNum(item.quantityOrdered) - safeNum(item.quantityReceived));
+      }
+    });
+  }
 
   // Pending GRN
-  const scopedGRNs = filterTenantScoped(grns as any[] || [], shopId) as GRN[];
-  const pendingGRNs = scopedGRNs.filter(g => {
-    const grnMatchesLoc =
-      g.projectId === projectId ||
-      (isWarehouse && isMainStoreLocation(g.projectId, (g as any).warehouseId));
-    if (!grnMatchesLoc) return false;
-    if (maxMs !== undefined && new Date(g.createdAt).getTime() > maxMs) return false;
-    return g.status === 'DRAFT' || g.status === 'PENDING_APPROVAL';
-  });
   let pendingGRNQty = 0;
-  pendingGRNs.forEach(g => {
-    const item = g.items?.find(i => i.productId === productId);
-    if (item) {
-      pendingGRNQty += safeNum(item.receivedQuantity);
-    }
-  });
+  if (options?.precomputed?.pendingGRNByProductId) {
+    pendingGRNQty = options.precomputed.pendingGRNByProductId.get(productId) || 0;
+  } else {
+    const scopedGRNs = filterTenantScoped(grns as any[] || [], shopId) as GRN[];
+    const pendingGRNs = scopedGRNs.filter(g => {
+      const grnMatchesLoc =
+        g.projectId === projectId ||
+        (isWarehouse && isMainStoreLocation(g.projectId, (g as any).warehouseId));
+      if (!grnMatchesLoc) return false;
+      if (maxMs !== undefined && new Date(g.createdAt).getTime() > maxMs) return false;
+      return g.status === 'DRAFT' || g.status === 'PENDING_APPROVAL';
+    });
+
+    pendingGRNs.forEach(g => {
+      const item = g.items?.find(i => i.productId === productId);
+      if (item) {
+        pendingGRNQty += safeNum(item.receivedQuantity);
+      }
+    });
+  }
 
   return {
     currentStock,
@@ -1313,6 +1474,16 @@ export function computeRetailInventoryRows(params: {
   let outOfStockProducts = 0;
   let incomingPOQuantity = 0;
 
+  const precomputed = buildStockCalculationIndex(
+    movements,
+    pos,
+    grns,
+    stocks,
+    reservations,
+    shopId,
+    MAIN_WAREHOUSE_PROJECT_ID
+  );
+
   const rows: RetailInventoryRow[] = scopedProducts.map(product => {
     const unitCostFallback = safeNum(product.purchasePrice ?? product.unitPrice ?? 0);
     const stockInfo = calculateStockForProduct(
@@ -1324,7 +1495,8 @@ export function computeRetailInventoryRows(params: {
       reservations,
       unitCostFallback,
       stocks,
-      shopId
+      shopId,
+      { precomputed }
     );
 
     const identity = resolveProductIdentity(product.id, [product], {

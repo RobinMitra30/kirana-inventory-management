@@ -38,7 +38,7 @@ import { DeleteConfirmModal } from '@/components/data-protection/DeleteConfirmMo
 import { VendorIntelligenceDialog } from '@/components/VendorIntelligenceDialog';
 
 export default function ProductsPage() {
-  const { profile, shop } = useAuth();
+  const { profile, shop, loading: authLoading } = useAuth();
   const shopId = profile?.shopId || shop?.shopId || '';
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -100,10 +100,12 @@ export default function ProductsPage() {
   }, [sizes, editingProduct?.subcategory]);
 
   useEffect(() => {
-    if (!shopId) {
-      setProducts([]);
-      setSuppliers([]);
-      setMappings([]);
+    if (authLoading || !shopId) {
+      if (!authLoading && !shopId) {
+        setProducts([]);
+        setSuppliers([]);
+        setMappings([]);
+      }
       return;
     }
     const unsubProducts = ProductService.subscribe(setProducts, { shopId });
@@ -114,7 +116,7 @@ export default function ProductsPage() {
       unsubSuppliers();
       unsubMappings();
     };
-  }, [shopId]);
+  }, [authLoading, shopId]);
 
   const scopedProducts = useMemo(
     () => filterTenantScoped(products as any[], shopId) as Product[],
@@ -173,6 +175,10 @@ export default function ProductsPage() {
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!shopId) {
+      toast.error('Active shop is not loaded yet. Please wait and try again.');
+      return;
+    }
     if (!newProduct.name || !newProduct.category || !newProduct.subcategory || !newProduct.uom) {
       toast.error('Please fill in all required fields');
       return;
@@ -181,8 +187,9 @@ export default function ProductsPage() {
       const internalSku = `SKU-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substr(2, 4).toUpperCase()}`;
       await ProductService.add({
         ...newProduct,
+        shopId,
         sku: internalSku,
-        hsnCode: '' // Cleared completely
+        hsnCode: newProduct.hsnCode || ''
       });
       setIsAddOpen(false);
       toast.success('Product added successfully');
@@ -248,7 +255,9 @@ export default function ProductsPage() {
       <BulkUploadDialog 
         open={isBulkOpen} 
         onOpenChange={setIsBulkOpen} 
-        existingProducts={products} 
+        existingProducts={scopedProducts}
+        suppliers={suppliers}
+        shopId={shopId}
         currentUser={profile ? { uid: profile.uid, name: profile.name } : undefined}
       />
 

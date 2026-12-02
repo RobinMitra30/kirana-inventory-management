@@ -14,6 +14,7 @@ import {
 } from '../types';
 import {
   calculateStockForProduct,
+  buildStockCalculationIndex,
   filterTenantScoped,
   isActiveCatalogProduct,
   getRetailReorderThreshold
@@ -437,30 +438,22 @@ export function applySupplierMappingInMemory(
   };
 }
 
-export function resolveProductSupplier(
-  product: Product,
-  scopedMappings: SupplierProductMapping[],
-  scopedSuppliers: Supplier[]
-): {
-  preferredSupplier: ReorderRecommendation['preferredSupplier'];
-  preferredMapping: SupplierProductMapping | null;
-  packSize: number;
-  moq: number;
-  leadTimeDays: number;
-  purchasePrice: number;
-  mappingSource: ReorderRecommendation['mappingSource'];
-  supplierProductCode: string;
-  mappedSupplierCount: number;
-  purchaseCostConfigured: boolean;
-  moqConfigured: boolean;
-  leadTimeConfigured: boolean;
-} {
-  const productShopId = String((product as any).shopId || '').trim() || undefined;
-  const tenantSuppliers = productShopId
-    ? (filterTenantScoped(scopedSuppliers as any[], productShopId) as Supplier[])
+export interface PrecomputedSupplierLookups {
+  supplierById: Map<string, Supplier>;
+  supplierByNormName: Map<string, Supplier>;
+  activeMappingsByProductId: Map<string, SupplierProductMapping[]>;
+}
+
+export function buildSupplierProductIndex(
+  scopedMappings: SupplierProductMapping[] = [],
+  scopedSuppliers: Supplier[] = [],
+  shopId?: string
+): PrecomputedSupplierLookups {
+  const tenantSuppliers = shopId
+    ? (filterTenantScoped(scopedSuppliers as any[], shopId) as Supplier[])
     : scopedSuppliers;
-  const tenantMappings = productShopId
-    ? (filterTenantScoped(scopedMappings as any[], productShopId) as SupplierProductMapping[])
+  const tenantMappings = shopId
+    ? (filterTenantScoped(scopedMappings as any[], shopId) as SupplierProductMapping[])
     : scopedMappings;
 
   const activeSuppliers = tenantSuppliers.filter(isSupplierActive);
@@ -476,6 +469,80 @@ export function resolveProductSupplier(
     }
   });
 
+  const activeMappingsByProductId = new Map<string, SupplierProductMapping[]>();
+  tenantMappings.forEach(m => {
+    if (!isMappingActive(m)) return;
+    const pid = m.productId;
+    if (!pid) return;
+    let list = activeMappingsByProductId.get(pid);
+    if (!list) {
+      list = [];
+      activeMappingsByProductId.set(pid, list);
+    }
+    list.push(m);
+  });
+
+  return {
+    supplierById,
+    supplierByNormName,
+    activeMappingsByProductId
+  };
+}
+
+export function resolveProductSupplier(
+  product: Product,
+  scopedMappings: SupplierProductMapping[],
+  scopedSuppliers: Supplier[],
+  precomputed?: PrecomputedSupplierLookups
+): {
+  preferredSupplier: ReorderRecommendation['preferredSupplier'];
+  preferredMapping: SupplierProductMapping | null;
+  packSize: number;
+  moq: number;
+  leadTimeDays: number;
+  purchasePrice: number;
+  mappingSource: ReorderRecommendation['mappingSource'];
+  supplierProductCode: string;
+  mappedSupplierCount: number;
+  purchaseCostConfigured: boolean;
+  moqConfigured: boolean;
+  leadTimeConfigured: boolean;
+} {
+  let supplierById: Map<string, Supplier>;
+  let supplierByNormName: Map<string, Supplier>;
+  let productMappings: SupplierProductMapping[];
+
+  if (precomputed) {
+    supplierById = precomputed.supplierById;
+    supplierByNormName = precomputed.supplierByNormName;
+    productMappings = precomputed.activeMappingsByProductId.get(product.id) || [];
+  } else {
+    const productShopId = String((product as any).shopId || '').trim() || undefined;
+    const tenantSuppliers = productShopId
+      ? (filterTenantScoped(scopedSuppliers as any[], productShopId) as Supplier[])
+      : scopedSuppliers;
+    const tenantMappings = productShopId
+      ? (filterTenantScoped(scopedMappings as any[], productShopId) as SupplierProductMapping[])
+      : scopedMappings;
+
+    const activeSuppliers = tenantSuppliers.filter(isSupplierActive);
+    supplierById = new Map<string, Supplier>();
+    supplierByNormName = new Map<string, Supplier>();
+
+    activeSuppliers.forEach(s => {
+      const sid = getSupplierIdValue(s);
+      if (sid) supplierById.set(sid, s);
+      const norm = normalizeSupplierName(s.supplierName);
+      if (norm && !supplierByNormName.has(norm)) {
+        supplierByNormName.set(norm, s);
+      }
+    });
+
+    productMappings = tenantMappings.filter(
+      m => m.productId === product.id && isMappingActive(m)
+    );
+  }
+
   const catalogPurchasePrice = parsePositiveFinite(product.purchasePrice);
   const catalogUnitPrice = parsePositiveFinite(product.unitPrice);
   const basePurchasePrice = catalogPurchasePrice ?? catalogUnitPrice ?? 0;
@@ -486,9 +553,6 @@ export function resolveProductSupplier(
   const productLeadTime = productLeadTimeRaw ?? 0;
 
   // 1. Authoritative active SupplierProductMapping linked to an active supplier
-  const productMappings = tenantMappings.filter(
-    m => m.productId === product.id && isMappingActive(m)
-  );
   const mappingsWithActiveSupplier = productMappings.filter(m =>
     supplierById.has(String(m.supplierId || '').trim())
   );
@@ -1048,6 +1112,17 @@ export const ReorderCalculationEngine = {
       observationWindowDays = Math.max(1, diffCalendarDaysInclusive(effectiveStart, effectiveEnd));
     }
 
+    const stockIndex = buildStockCalculationIndex(
+      movements,
+      scopedPOs,
+      grns,
+      stocks,
+      [],
+      shopId,
+      MAIN_WAREHOUSE_PROJECT_ID
+    );
+    const supplierIndex = buildSupplierProductIndex(scopedMappings, scopedSuppliers, shopId);
+
     return scopedProducts.map(product => {
       // 1 & 2. Canonical Current Stock & Incoming Stock calculation (single source of truth)
       const stockInfo = calculateStockForProduct(
@@ -1059,7 +1134,8 @@ export const ReorderCalculationEngine = {
         [],
         product.purchasePrice || product.unitPrice || 0,
         stocks,
-        shopId
+        shopId,
+        { precomputed: stockIndex }
       );
       const currentStock = stockInfo.currentStock;
       const incomingStock = stockInfo.incomingQuantity;
@@ -1080,7 +1156,7 @@ export const ReorderCalculationEngine = {
         purchaseCostConfigured,
         moqConfigured,
         leadTimeConfigured
-      } = resolveProductSupplier(product, scopedMappings, scopedSuppliers);
+      } = resolveProductSupplier(product, scopedMappings, scopedSuppliers, supplierIndex);
 
       // 4. Sales History & ADS calculation (CSV salesRecords + net FINALIZED POS salesInvoices)
       const importedSold = importedSoldByProduct.get(product.id) || 0;

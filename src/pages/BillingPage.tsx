@@ -30,7 +30,6 @@ import {
 } from '@/services/store';
 import { Product, Stock, SalesInvoice, SalesInvoiceLineItem, StockMovement, PurchaseOrder, GRN, MAIN_WAREHOUSE_PROJECT_ID } from '@/types';
 import { buildPosStockDiagnostic, calculateStockForProduct, filterTenantScoped } from '@/utils/inventory';
-import { downloadPosInvoicePdf, printPosInvoicePdf } from '@/utils/posInvoicePdf';
 import { useAuth } from '@/lib/auth-context';
 import { toast } from 'sonner';
 import { formatDateIndian } from "@/utils/dateFormatter";
@@ -448,6 +447,7 @@ export default function BillingPage() {
 
   const downloadInvoicePDF = async (inv: SalesInvoice) => {
     try {
+      const { downloadPosInvoicePdf } = await import('@/utils/posInvoicePdf');
       await downloadPosInvoicePdf(inv, shop);
       toast.success("Invoice PDF downloaded successfully");
     } catch (err: any) {
@@ -458,6 +458,7 @@ export default function BillingPage() {
 
   const printInvoicePDF = async (inv: SalesInvoice) => {
     try {
+      const { printPosInvoicePdf } = await import('@/utils/posInvoicePdf');
       await printPosInvoicePdf(inv, shop);
     } catch (err: any) {
       console.error("PDF print error:", err);

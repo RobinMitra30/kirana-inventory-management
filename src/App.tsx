@@ -75,6 +75,7 @@ const Dashboard = lazyWithRetry(() => import('./pages/Dashboard'), 'Dashboard');
 const InventoryDashboard = lazyWithRetry(() => import('./pages/InventoryDashboard'), 'InventoryDashboard');
 const ProductsPage = lazyWithRetry(() => import('./pages/ProductsPage'), 'ProductsPage');
 const InventoryControl = lazyWithRetry(() => import('./pages/InventoryControl'), 'InventoryControl');
+const ReturnsPage = lazyWithRetry(() => import('./pages/ReturnsPage'), 'ReturnsPage');
 const SalesImportPage = lazyWithRetry(() => import('./pages/SalesImportPage'), 'SalesImportPage');
 const ReorderRecommendationsPage = lazyWithRetry(() => import('./pages/ReorderRecommendationsPage'), 'ReorderRecommendationsPage');
 const AiAssistantPage = lazyWithRetry(() => import('./pages/AiAssistantPage'), 'AiAssistantPage');
@@ -165,6 +166,7 @@ export default function App() {
                         <Route path="/inventory/dashboard" element={<InventoryDashboard />} />
                         <Route path="/products" element={<ProductsPage />} />
                         <Route path="/inventory/control" element={<InventoryControl />} />
+                        <Route path="/returns" element={<ReturnsPage />} />
                         <Route path="/inventory/sales-import" element={<SalesImportPage />} />
                         <Route path="/reorder-recommendations" element={<ReorderRecommendationsPage />} />
                         <Route path="/ai-assistant" element={<AiAssistantPage />} />

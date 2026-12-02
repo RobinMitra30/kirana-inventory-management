@@ -23,7 +23,7 @@ import { formatDateIndian } from "@/utils/dateFormatter";
 
 export default function Dashboard() {
   const navigate = useNavigate();
-  const { profile, shop, user } = useAuth();
+  const { profile, shop, user, loading: authLoading } = useAuth();
   const shopId = profile?.shopId || shop?.shopId || '';
 
   const [products, setProducts] = useState<Product[]>([]);
@@ -35,18 +35,52 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    const unsubProducts = ProductService.subscribe(setProducts);
-    const unsubPOs = POService.subscribe(setPurchaseOrders);
-    const unsubStocks = InventoryService.subscribe(setStocks);
-    const unsubMovements = MovementService.subscribe(setMovements);
-    const unsubGrns = GRNService.subscribe(setGrns);
-    const unsubSuppliers = SupplierService.subscribe(shopId, setSuppliers);
+    if (authLoading) {
+      setLoading(true);
+      return;
+    }
+    if (!shopId) {
+      setProducts([]);
+      setPurchaseOrders([]);
+      setStocks([]);
+      setMovements([]);
+      setGrns([]);
+      setSuppliers([]);
+      setLoading(false);
+      return;
+    }
+
+    let isActive = true;
+    const unsubProducts = ProductService.subscribe(
+      (items) => { if (isActive) setProducts(items); },
+      { shopId }
+    );
+    const unsubPOs = POService.subscribe(
+      (items) => { if (isActive) setPurchaseOrders(items); },
+      { shopId }
+    );
+    const unsubStocks = InventoryService.subscribe(
+      (items) => { if (isActive) setStocks(items); },
+      { shopId }
+    );
+    const unsubMovements = MovementService.subscribe(
+      (items) => { if (isActive) setMovements(items); },
+      { shopId }
+    );
+    const unsubGrns = GRNService.subscribe(
+      (items) => { if (isActive) setGrns(items); },
+      { shopId }
+    );
+    const unsubSuppliers = SupplierService.subscribe(shopId, (items) => {
+      if (isActive) setSuppliers(items);
+    });
 
     const timer = setTimeout(() => {
-      setLoading(false);
-    }, 400);
+      if (isActive) setLoading(false);
+    }, 300);
 
     return () => {
+      isActive = false;
       unsubProducts();
       unsubPOs();
       unsubStocks();
@@ -55,7 +89,7 @@ export default function Dashboard() {
       unsubSuppliers();
       clearTimeout(timer);
     };
-  }, [shopId]);
+  }, [authLoading, shopId]);
 
 
   if (loading) {

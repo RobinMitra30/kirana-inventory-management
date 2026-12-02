@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { Product } from '@/types';
 import { ProductService } from '@/services/store';
+import { useAuth } from '@/lib/auth-context';
 import { 
   Popover, 
   PopoverContent, 
@@ -49,6 +50,8 @@ export function SearchableMaterialSelector({
   excludeProductIds = [],
   error = false
 }: SearchableMaterialSelectorProps & { excludeProductIds?: string[], error?: boolean }) {
+  const { profile, shop } = useAuth();
+  const activeShopId = profile?.shopId || shop?.shopId || '';
   const { uoms, addUOM } = useMDM();
   const [open, setOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -220,6 +223,10 @@ export function SearchableMaterialSelector({
       toast.error('Material name is required');
       return;
     }
+    if (!activeShopId) {
+      toast.error('Active shop is required before adding a product.');
+      return;
+    }
     setIsSubmitting(true);
     try {
       // Check for duplicate name
@@ -235,6 +242,7 @@ export function SearchableMaterialSelector({
 
       const generatedSku = `MAT-${Date.now().toString().slice(-6)}`;
       const newProductDoc = {
+        shopId: activeShopId,
         name: newName.trim(),
         size: newSize.trim(),
         category: newCategory,

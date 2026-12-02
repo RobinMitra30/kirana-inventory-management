@@ -28,6 +28,16 @@ import {
   DialogHeader,
   DialogTitle
 } from '@/components/ui/dialog';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle
+} from '@/components/ui/alert-dialog';
 import { Label } from '@/components/ui/label';
 import {
   Truck,
@@ -87,14 +97,16 @@ const EMPTY_MAPPING_FORM: MappingFormState = {
 };
 
 export default function SuppliersPage() {
-  const { profile, shop } = useAuth();
-  const shopId = profile?.shopId || shop?.shopId || (shop as any)?.id || '';
+  const { profile, shop, loading: authLoading } = useAuth();
+  const shopId = profile?.shopId || shop?.shopId || '';
   const canManageMappings = isAuthorizedMappingManager(profile, shopId);
 
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [mappings, setMappings] = useState<SupplierProductMapping[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [isSyncingCatalogMatches, setIsSyncingCatalogMatches] = useState(false);
+  const [pendingStatusAction, setPendingStatusAction] = useState<{ supplier: Supplier; nextActive: boolean } | null>(null);
+  const [isUpdatingSupplierStatus, setIsUpdatingSupplierStatus] = useState(false);
 
   const [activeTab, setActiveTab] = useState<'SUPPLIERS' | 'PRODUCTS'>('SUPPLIERS');
   const [search, setSearch] = useState('');
@@ -123,6 +135,7 @@ export default function SuppliersPage() {
   const [formData, setFormData] = useState(EMPTY_SUPPLIER_FORM);
 
   useEffect(() => {
+    if (authLoading) return;
     if (!shopId) {
       setSuppliers([]);
       setMappings([]);
@@ -138,7 +151,7 @@ export default function SuppliersPage() {
       unsubMappings();
       unsubProducts();
     };
-  }, [shopId]);
+  }, [authLoading, shopId]);
 
   const scopedProducts = useMemo(
     () => (filterTenantScoped(products as any[], shopId) as Product[]).filter(isActiveCatalogProduct),
@@ -352,7 +365,13 @@ export default function SuppliersPage() {
 
     try {
       if (editingSupplier) {
-        await SupplierService.update(editingSupplier.supplierId, formData, profile);
+        await SupplierService.update(
+          editingSupplier.supplierId,
+          formData,
+          profile,
+          shopId,
+          editingSupplier.docId
+        );
         toast.success('Supplier updated successfully.');
       } else {
         await SupplierService.add(shopId, formData, profile);
@@ -366,17 +385,59 @@ export default function SuppliersPage() {
     }
   };
 
-  const handleDeactivate = async (supplierId: string) => {
+  const requestSupplierStatusChange = (supplier: Supplier, nextActive: boolean) => {
     if (!canManageMappings) {
-      toast.error('Only authorized Owners or Managers can deactivate suppliers.');
+      toast.error('Only authorized Owners or Managers can update supplier status.');
       return;
     }
-    if (!confirm('Are you sure you want to deactivate this supplier? Historical purchase records will be preserved.')) return;
+    if (isUpdatingSupplierStatus) return;
+    const currentlyActive = isSupplierActive(supplier);
+    if (currentlyActive === nextActive) return;
+    setPendingStatusAction({ supplier, nextActive });
+  };
+
+  const handleConfirmSupplierStatusChange = async () => {
+    if (!pendingStatusAction || isUpdatingSupplierStatus) return;
+    if (!canManageMappings) {
+      toast.error('Only authorized Owners or Managers can update supplier status.');
+      return;
+    }
+
+    const { supplier, nextActive } = pendingStatusAction;
+    if (isSupplierActive(supplier) === nextActive) {
+      setPendingStatusAction(null);
+      return;
+    }
+
+    setIsUpdatingSupplierStatus(true);
     try {
-      await SupplierService.deactivate(supplierId, profile);
-      toast.success('Supplier deactivated.');
+      const result = await SupplierService.setStatus(
+        supplier.supplierId,
+        nextActive,
+        profile,
+        shopId,
+        supplier.docId
+      );
+
+      setSuppliers(prev =>
+        prev.map(s =>
+          s.supplierId === result.supplierId || (result.docId && s.docId === result.docId)
+            ? { ...s, isActive: result.isActive, updatedAt: result.supplier.updatedAt }
+            : s
+        )
+      );
+
+      setPendingStatusAction(null);
+      toast.success(
+        nextActive
+          ? `${supplier.supplierName} activated.`
+          : `${supplier.supplierName} deactivated.`
+      );
     } catch (err: any) {
-      toast.error(err.message || 'Failed to deactivate supplier.');
+      console.error('Supplier status update failed:', err);
+      toast.error(err?.message || `Failed to ${nextActive ? 'activate' : 'deactivate'} supplier.`);
+    } finally {
+      setIsUpdatingSupplierStatus(false);
     }
   };
 
@@ -757,7 +818,7 @@ export default function SuppliersPage() {
                         size="sm"
                         onClick={() => {
                           setMappedProductSearch('');
-                          setMappedFilter('ACTIVE');
+                          setMappedFilter(isSupplierActive(sup) ? 'ACTIVE' : 'ALL');
                           setSelectedSupplierIdForDetails(sup.supplierId);
                         }}
                         className="text-teal-600 hover:text-teal-700 hover:bg-teal-50 font-bold text-xs h-9 px-3 gap-1 rounded-xl"
@@ -1029,9 +1090,17 @@ export default function SuppliersPage() {
 
       {/* Supplier Details & Mapped Products Modal */}
       {selectedSupplierForDetails && (
-        <Dialog open={Boolean(selectedSupplierForDetails)} onOpenChange={() => setSelectedSupplierIdForDetails(null)}>
+        <Dialog
+          open={Boolean(selectedSupplierForDetails)}
+          onOpenChange={open => {
+            if (!open && !isUpdatingSupplierStatus) {
+              setPendingStatusAction(null);
+              setSelectedSupplierIdForDetails(null);
+            }
+          }}
+        >
           <DialogContent className="max-w-5xl bg-white/95 backdrop-blur-2xl rounded-[2.5rem] p-8 shadow-2xl border-white/80 max-h-[90vh] overflow-y-auto">
-            <DialogHeader className="flex flex-row items-center justify-between pb-4 border-b border-slate-100">
+            <DialogHeader className="flex flex-row items-center justify-between gap-4 pr-10 pb-4 border-b border-slate-100">
               <div>
                 <div className="flex items-center gap-2">
                   <DialogTitle className="text-2xl font-extrabold text-slate-900">
@@ -1045,8 +1114,10 @@ export default function SuppliersPage() {
               </div>
 
               {canManageMappings && (
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 shrink-0">
                   <Button
+                    type="button"
+                    disabled={isUpdatingSupplierStatus}
                     onClick={() => {
                       setEditingSupplier(selectedSupplierForDetails);
                       setFormData({
@@ -1069,14 +1140,27 @@ export default function SuppliersPage() {
                     <Edit2 className="w-3.5 h-3.5" />
                     Edit
                   </Button>
-                  {isSupplierActive(selectedSupplierForDetails) && (
+                  {isSupplierActive(selectedSupplierForDetails) ? (
                     <Button
-                      onClick={() => handleDeactivate(selectedSupplierForDetails.supplierId)}
+                      type="button"
+                      disabled={isUpdatingSupplierStatus}
+                      onClick={() => requestSupplierStatusChange(selectedSupplierForDetails, false)}
                       variant="outline"
                       size="sm"
                       className="rounded-xl font-bold h-9 text-red-600 border-red-200 hover:bg-red-50"
                     >
-                      Deactivate
+                      {isUpdatingSupplierStatus ? 'Deactivating...' : 'Deactivate'}
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      disabled={isUpdatingSupplierStatus}
+                      onClick={() => requestSupplierStatusChange(selectedSupplierForDetails, true)}
+                      variant="outline"
+                      size="sm"
+                      className="rounded-xl font-bold h-9 text-emerald-700 border-emerald-200 hover:bg-emerald-50"
+                    >
+                      {isUpdatingSupplierStatus ? 'Activating...' : 'Activate'}
                     </Button>
                   )}
                 </div>
@@ -1347,6 +1431,51 @@ export default function SuppliersPage() {
                 )}
               </div>
             </div>
+
+            <AlertDialog
+              open={Boolean(pendingStatusAction)}
+              onOpenChange={open => {
+                if (!open && !isUpdatingSupplierStatus) {
+                  setPendingStatusAction(null);
+                }
+              }}
+            >
+              <AlertDialogContent className="z-[60] max-w-md bg-white rounded-2xl p-6 shadow-2xl border border-slate-200">
+                <AlertDialogHeader>
+                  <AlertDialogTitle className="text-lg font-bold text-slate-900">
+                    {pendingStatusAction?.nextActive ? 'Activate Supplier' : 'Deactivate Supplier'}
+                  </AlertDialogTitle>
+                  <AlertDialogDescription className="text-sm text-slate-600">
+                    {pendingStatusAction?.nextActive
+                      ? `Are you sure you want to activate ${pendingStatusAction.supplier.supplierName}? They will be available again for purchase orders and product mappings.`
+                      : `Are you sure you want to deactivate ${pendingStatusAction?.supplier.supplierName}? All existing product mappings and historical purchase records will be preserved.`}
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter className="bg-transparent border-t-0 mx-0 mb-0 px-0 pt-2 pb-0">
+                  <AlertDialogCancel variant="outline" size="default" disabled={isUpdatingSupplierStatus}>
+                    Cancel
+                  </AlertDialogCancel>
+                  <AlertDialogAction
+                    type="button"
+                    disabled={isUpdatingSupplierStatus}
+                    onClick={handleConfirmSupplierStatusChange}
+                    className={
+                      pendingStatusAction?.nextActive
+                        ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                        : 'bg-red-600 hover:bg-red-700 text-white'
+                    }
+                  >
+                    {isUpdatingSupplierStatus
+                      ? pendingStatusAction?.nextActive
+                        ? 'Activating...'
+                        : 'Deactivating...'
+                      : pendingStatusAction?.nextActive
+                        ? 'Confirm Activate'
+                        : 'Confirm Deactivate'}
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
           </DialogContent>
         </Dialog>
       )}

@@ -65,22 +65,33 @@ export default function ReportsPage() {
   >('MATERIAL_REQUIREMENT');
 
   useEffect(() => {
+    if (!shopId) {
+      setPos([]);
+      setMovements([]);
+      setProducts([]);
+      setSuppliers([]);
+      setGrns([]);
+      setStocks([]);
+      setIsLoading(false);
+      return;
+    }
+
     let isMounted = true;
     const unsubPO = POService.subscribe((data) => {
       if (isMounted) {
         setPos(projectIdParam ? data.filter(d => d.projectId === projectIdParam) : data);
       }
-    });
+    }, { shopId });
     const unsubMovements = MovementService.subscribe((data) => {
       if (isMounted) {
         setMovements(projectIdParam ? data.filter(d => d.projectId === projectIdParam) : data);
       }
-    });
+    }, { shopId });
     const unsubProducts = ProductService.subscribe((data) => {
       if (isMounted) {
         setProducts(data);
       }
-    });
+    }, { shopId });
     const unsubProjects = ProjectService.subscribeRoleAware(profile, (data) => {
       if (isMounted) {
         setProjects(data);
@@ -91,26 +102,22 @@ export default function ReportsPage() {
         setVendors(data);
       }
     });
-    const unsubSuppliers = shopId
-      ? SupplierService.subscribe(shopId, (data) => {
-          if (isMounted) {
-            setSuppliers(data);
-          }
-        })
-      : () => {};
+    const unsubSuppliers = SupplierService.subscribe(shopId, (data) => {
+      if (isMounted) {
+        setSuppliers(data);
+      }
+    });
     const unsubGrns = GRNService.subscribe((data) => {
       if (isMounted) {
         setGrns(projectIdParam ? data.filter(d => d.projectId === projectIdParam) : data);
       }
-    });
+    }, { shopId });
     const unsubStocks = InventoryService.subscribe((data) => {
       if (isMounted) {
         setStocks(projectIdParam ? data.filter(d => d.projectId === projectIdParam) : data);
       }
-    });
+    }, { shopId });
 
-    // Instead of synchronously setting loading false, wait for initial load if necessary, or do it on mount.
-    // Setting it in timeout prevents the synchronous effect trigger warning
     setTimeout(() => {
       if (isMounted) setIsLoading(false);
     }, 0);
@@ -126,7 +133,7 @@ export default function ReportsPage() {
       unsubGrns();
       unsubStocks();
     };
-  }, [projectIdParam, shopId]);
+  }, [projectIdParam, shopId, profile]);
 
   const allVendors = useMemo(() => mergeVendorsAndSuppliers(vendors, suppliers), [vendors, suppliers]);
 
