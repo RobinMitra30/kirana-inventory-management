@@ -71,6 +71,8 @@ function lazyWithRetry<T extends React.ComponentType<any>>(
 
 // Lazy-loaded retail application pages
 const AboutUs = lazyWithRetry(() => import('./pages/AboutUs'), 'AboutUs');
+const PrivacyPolicyPage = lazyWithRetry(() => import('./pages/PrivacyPolicyPage'), 'PrivacyPolicyPage');
+const TermsPage = lazyWithRetry(() => import('./pages/TermsPage'), 'TermsPage');
 const Dashboard = lazyWithRetry(() => import('./pages/Dashboard'), 'Dashboard');
 const InventoryDashboard = lazyWithRetry(() => import('./pages/InventoryDashboard'), 'InventoryDashboard');
 const ProductsPage = lazyWithRetry(() => import('./pages/ProductsPage'), 'ProductsPage');
@@ -151,6 +153,11 @@ export default function App() {
               <Route path="/home" element={<LandingPage />} />
               <Route path="/landing" element={<LandingPage />} />
               <Route path="/about" element={<AboutUs />} />
+              <Route path="/privacy-policy" element={<PrivacyPolicyPage />} />
+              <Route path="/privacy" element={<Navigate to="/privacy-policy" replace />} />
+              <Route path="/terms" element={<TermsPage />} />
+              <Route path="/terms-of-service" element={<Navigate to="/terms" replace />} />
+              <Route path="/terms-and-conditions" element={<Navigate to="/terms" replace />} />
               <Route path="/login" element={<LoginPage />} />
               <Route path="/onboarding" element={
                 <OnboardingRoute>

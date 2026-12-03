@@ -4,6 +4,7 @@ import { ArrowRight, CheckCircle2, TrendingUp, Package, AlertTriangle, ShoppingC
 import { Button } from '@/components/ui/button';
 import { Link } from 'react-router-dom';
 import { Card } from '@/components/ui/card';
+import { scrollToLandingSection } from '@/lib/scrollToSection';
 
 export function HeroSection() {
   return (
@@ -44,7 +45,14 @@ export function HeroSection() {
                   Get Started <ArrowRight className="w-5 h-5 ml-2" />
                 </Button>
               </Link>
-              <a href="#features">
+              <a
+                href="#features"
+                onClick={(e) => {
+                  if (scrollToLandingSection('features')) {
+                    e.preventDefault();
+                  }
+                }}
+              >
                 <Button size="lg" variant="outline" className="rounded-xl px-8 py-7 text-lg font-bold border-slate-200 bg-white/60 hover:bg-white text-slate-800 w-full sm:w-auto shadow-sm">
                   Explore Features
                 </Button>
