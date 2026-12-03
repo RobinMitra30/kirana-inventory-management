@@ -21,6 +21,13 @@ import {
   SalesReturn
 } from "./src/types";
 import { loadConfig } from "./src/server/config/env";
+import {
+  authorizePasswordResetRequest,
+  isAllowedCorsOrigin,
+  isValidPublicWebUrl,
+  resolveSafeBackupPath,
+  validateManagedUserCreateRequest
+} from "./server/security/securityHelpers";
 
 // Load and validate configuration on startup (fail-fast)
 const config = loadConfig();
@@ -30,9 +37,8 @@ if (config.olostepApiKey) {
   olostepService.setApiKey(config.olostepApiKey);
 }
 
-// Use Firebase Client SDK for legacy manual user creation helper.
+// Secondary client SDK fallback for read/lookup helpers when Admin SDK credentials are absent
 import { initializeApp, getApps } from "firebase/app";
-import { getAuth, createUserWithEmailAndPassword, updateProfile, signOut } from "firebase/auth";
 import { getFirestore, doc, setDoc, getDocs, updateDoc, collection, query, where, addDoc } from "firebase/firestore";
 import fs from "fs";
 
@@ -48,10 +54,10 @@ try {
   console.error("Failed to read or parse firebase config", error);
 }
 
-// We use a secondary app so we don't interfere with anything
+// Secondary app for Firestore client-mode fallback
 const adminApp = (firebaseConfig && !getApps().length) ? initializeApp(firebaseConfig) : (getApps().length ? getApps()[0] : null);
-const adminAuth = adminApp ? getAuth(adminApp) : null;
 const adminDb = (adminApp && firebaseConfig) ? getFirestore(adminApp, firebaseConfig.firestoreDatabaseId) : null;
+const BACKUPS_DIR = path.resolve(process.cwd(), "backups");
 
 process.on('unhandledRejection', (reason, promise) => {
   console.error('Unhandled Rejection at:', promise, 'reason:', reason);
@@ -87,11 +93,29 @@ const initializeAdminSdk = () => {
   return false;
 };
 
+const getConfiguredFirestore = () => {
+  return getAdminFirestore(admin.app(), firebaseConfig?.firestoreDatabaseId || "(default)");
+};
+
 async function startServer() {
   const app = express();
   const PORT = config.port;
 
-  app.use(cors());
+  const configuredOrigins = String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  app.use(cors({
+    origin: (origin, callback) => {
+      if (isAllowedCorsOrigin(origin, configuredOrigins)) {
+        callback(null, true);
+      } else {
+        callback(new Error('Origin not allowed by CORS policy'));
+      }
+    },
+    credentials: true
+  }));
   app.use(express.json({ limit: "50mb" }));
   app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
@@ -110,166 +134,238 @@ async function startServer() {
 
     try {
       const decodedToken = await admin.auth().verifyIdToken(token);
-      const dbRef = admin.firestore();
+      const dbRef = getConfiguredFirestore();
       const userDoc = await dbRef.collection('users').doc(decodedToken.uid).get();
       if (userDoc.exists) {
         const userData = userDoc.data();
-        // Strictly require platform ADMIN role. Shop Owner or Manager cannot access platform administration.
-        if (userData?.role === 'ADMIN') {
+        const isActive = String(userData?.status || 'ACTIVE').toUpperCase() === 'ACTIVE';
+        if (isActive && userData?.role === 'ADMIN') {
           (req as any).user = { uid: decodedToken.uid, ...userData };
           return next();
         }
       }
-      return res.status(403).json({ error: "Forbidden: Platform ADMIN privileges required. Shop Owners and Managers cannot access platform administration." });
+      return res.status(403).json({ error: "Forbidden: Platform ADMIN privileges required." });
     } catch (err: any) {
       console.error("Token verification failed:", err);
       return res.status(401).json({ error: "Unauthorized: Invalid token" });
     }
   };
 
-  // Upload or receive backup file directly
+  const verifyOwnerOrPlatformAdmin = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ error: "Unauthorized: Missing or invalid token" });
+    }
+
+    const token = authHeader.split('Bearer ')[1];
+    const isAdminReady = initializeAdminSdk();
+
+    if (!isAdminReady) {
+      return res.status(503).json({ error: "Server-side Firebase Admin SDK not configured. Provide Firebase service account credentials in .env." });
+    }
+
+    try {
+      const decodedToken = await admin.auth().verifyIdToken(token);
+      const dbRef = getConfiguredFirestore();
+      const userDoc = await dbRef.collection('users').doc(decodedToken.uid).get();
+      if (userDoc.exists) {
+        const userData = userDoc.data();
+        const isActive = String(userData?.status || 'ACTIVE').toUpperCase() === 'ACTIVE';
+        const role = String(userData?.role || '').toUpperCase();
+        if (isActive && (role === 'ADMIN' || role === 'OWNER')) {
+          (req as any).user = { uid: decodedToken.uid, ...userData };
+          return next();
+        }
+      }
+      return res.status(403).json({ error: "Forbidden: Active Shop Owner or Platform Admin privileges required." });
+    } catch (err: any) {
+      console.error("Token verification failed:", err);
+      return res.status(401).json({ error: "Unauthorized: Invalid token" });
+    }
+  };
+
+  // Upload or receive backup file directly (path-confined to BACKUPS_DIR)
   app.post("/api/admin/upload-backup", verifyPlatformAdmin, (req, res) => {
     try {
       const payload = req.body;
       if (!payload || !payload.collections) {
         return res.status(400).json({ error: "Invalid backup JSON structure. Missing collections." });
       }
-      const fileName = req.query.filename ? String(req.query.filename) : "SiteFlow_Backup_2026-09-30_19-06.json";
-      const targetPath = path.join(process.cwd(), fileName);
-      fs.writeFileSync(targetPath, JSON.stringify(payload, null, 2), "utf8");
-      console.log(`[Server] Saved backup file to: ${targetPath}`);
+      const safePath = resolveSafeBackupPath(BACKUPS_DIR, req.query.filename);
+      if ('error' in safePath) {
+        return res.status(400).json({ error: safePath.error });
+      }
+      fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+      fs.writeFileSync(safePath.filePath, JSON.stringify(payload, null, 2), "utf8");
+      console.log(`[Server] Saved backup file: ${safePath.fileName}`);
       return res.status(200).json({
         message: "Backup file saved successfully",
-        filePath: targetPath,
+        fileName: safePath.fileName,
         collections: Object.keys(payload.collections).length,
         totalDocuments: payload.metadata?.totalDocuments || 0
       });
     } catch (e: any) {
       console.error("[Server] Error saving backup file:", e);
-      return res.status(500).json({ error: e.message });
+      return res.status(500).json({ error: "Failed to save backup file." });
     }
   });
 
-  // Check if backup file is present on disk
+  // Check if backup file is present on disk (path-confined to BACKUPS_DIR)
   app.get("/api/admin/backup-file-status", verifyPlatformAdmin, (req, res) => {
-    const fileName = req.query.filename ? String(req.query.filename) : "SiteFlow_Backup_2026-09-30_19-06.json";
-    const filePath = path.join(process.cwd(), fileName);
-    if (fs.existsSync(filePath)) {
+    const safePath = resolveSafeBackupPath(BACKUPS_DIR, req.query.filename);
+    if ('error' in safePath) {
+      return res.status(400).json({ error: safePath.error });
+    }
+    if (fs.existsSync(safePath.filePath)) {
       try {
-        const stat = fs.statSync(filePath);
+        const stat = fs.statSync(safePath.filePath);
         return res.json({
           exists: true,
-          fileName,
+          fileName: safePath.fileName,
           sizeBytes: stat.size,
           modifiedAt: stat.mtime
         });
       } catch (e: any) {
-        return res.json({ exists: true, error: e.message });
+        return res.status(500).json({ exists: false, error: "Failed to inspect backup file." });
       }
     } else {
-      return res.json({ exists: false, fileName });
+      return res.json({ exists: false, fileName: safePath.fileName });
     }
   });
 
-  // Get backup file content from disk
+  // Get backup file content from disk (path-confined to BACKUPS_DIR)
   app.get("/api/admin/get-backup-file", verifyPlatformAdmin, (req, res) => {
-    const fileName = req.query.filename ? String(req.query.filename) : "SiteFlow_Backup_2026-09-30_19-06.json";
-    const filePath = path.join(process.cwd(), fileName);
-    if (!fs.existsSync(filePath)) {
-      return res.status(404).json({ error: `File ${fileName} not found on server.` });
+    const safePath = resolveSafeBackupPath(BACKUPS_DIR, req.query.filename);
+    if ('error' in safePath) {
+      return res.status(400).json({ error: safePath.error });
+    }
+    if (!fs.existsSync(safePath.filePath)) {
+      return res.status(404).json({ error: `Backup file ${safePath.fileName} not found on server.` });
     }
     try {
-      const content = fs.readFileSync(filePath, "utf8");
+      const content = fs.readFileSync(safePath.filePath, "utf8");
       const parsed = JSON.parse(content);
       return res.json(parsed);
     } catch (e: any) {
-      return res.status(500).json({ error: `Failed to read ${fileName}: ${e.message}` });
+      return res.status(500).json({ error: `Failed to read backup file ${safePath.fileName}.` });
     }
   });
 
-  // Backend endpoint to manually create users
-  app.post("/api/admin/users", verifyPlatformAdmin, async (req, res) => {
-    const { username, password, name, role, projects, status } = req.body;
+  // Backend endpoint to provision shop team members / users via Firebase Admin SDK
+  app.post("/api/admin/users", verifyOwnerOrPlatformAdmin, async (req, res) => {
+    const actor = (req as any).user;
+    const validatedResult = validateManagedUserCreateRequest({ actor, body: req.body || {} });
 
-    if (!username || !password || !name || !role) {
-      return res.status(400).json({ error: "Missing required fields" });
+    if ('error' in validatedResult) {
+      return res.status(validatedResult.status).json({ error: validatedResult.error });
     }
 
+    const validated = validatedResult.data;
+    const dbRef = getConfiguredFirestore();
+    let createdAuthUid: string | null = null;
+
     try {
-      // Map username to system email, sanitizing to allow only alphanumeric and underscores
-      const sanitizedUsername = username.trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
-      if (!sanitizedUsername) {
-          return res.status(400).json({ error: "Invalid username format" });
-      }
-      const email = `${sanitizedUsername}@system.local`;
-      
-      const userCredential = await createUserWithEmailAndPassword(adminAuth, email, password);
-      
-      // Update display name
-      await updateProfile(userCredential.user, { displayName: name });
-
-      // Create the user profile document in Firestore
-      await setDoc(doc(adminDb, "users", userCredential.user.uid), {
-        uid: userCredential.user.uid,
-        name: name,
-        email: email,
-        username: username,
-        role: role,
-        assignedProjects: projects || [],
-        status: status || 'active',
-        createdAt: new Date().toISOString()
+      const userRecord = await admin.auth().createUser({
+        email: validated.email,
+        password: validated.password,
+        displayName: validated.name,
+        disabled: validated.status === 'INACTIVE'
       });
-      
-      // Sign out immediately to clear state
-      await signOut(adminAuth);
+      createdAuthUid = userRecord.uid;
 
-      return res.json({ 
-        message: "User created successfully", 
-        uid: userCredential.user.uid,
-        email
+      const now = new Date().toISOString();
+      const batch = dbRef.batch();
+      const userDocRef = dbRef.collection("users").doc(userRecord.uid);
+      batch.set(userDocRef, {
+        uid: userRecord.uid,
+        name: validated.name,
+        email: validated.email,
+        username: validated.sanitizedUsername,
+        role: validated.role,
+        shopId: validated.shopId,
+        assignedProjects: validated.assignedProjects,
+        status: validated.status,
+        createdBy: actor.uid,
+        createdAt: now,
+        updatedAt: now
+      });
+
+      if (validated.shopId) {
+        const membershipRef = dbRef.collection("shopMemberships").doc(`${validated.shopId}_${userRecord.uid}`);
+        batch.set(membershipRef, {
+          shopId: validated.shopId,
+          uid: userRecord.uid,
+          role: validated.role,
+          status: validated.status,
+          createdAt: now,
+          updatedAt: now
+        });
+      }
+
+      const auditRef = dbRef.collection("audit_logs").doc();
+      batch.set(auditRef, {
+        action: 'USER_CREATED',
+        shopId: validated.shopId,
+        adminUid: actor.uid,
+        targetUid: userRecord.uid,
+        assignedRole: validated.role,
+        timestamp: now
+      });
+
+      await batch.commit();
+
+      return res.status(201).json({
+        message: "User created successfully",
+        uid: userRecord.uid,
+        email: validated.email,
+        shopId: validated.shopId,
+        role: validated.role
       });
     } catch (error: any) {
-      if (error.code === 'auth/email-already-in-use') {
-        // Suppress massive stack trace for known error
+      if (createdAuthUid) {
+        await admin.auth().deleteUser(createdAuthUid).catch(() => {});
+      }
+      if (error?.code === 'auth/email-already-exists' || error?.code === 'auth/email-already-in-use') {
         console.warn("Manual user creation skipped: Username already exists.");
         return res.status(400).json({ error: "Username already exists. Please choose a different username." });
       }
-      console.error("Error creating manual user:", error);
-      return res.status(500).json({ error: error.message });
+      console.error("Error creating user via Admin SDK:", error);
+      return res.status(500).json({ error: "Failed to create team member." });
     }
   });
 
-  app.post("/api/admin/users/:uid/reset-password", verifyPlatformAdmin, async (req, res) => {
-    const targetUid = req.params.uid;
-    const adminUid = (req as any).user.uid;
-    console.log(`[Audit] Platform Admin ${adminUid} requested password reset for target user ${targetUid}`);
-    
-    const isAdminReady = initializeAdminSdk();
-    
-    if (isAdminReady) {
-      try {
-        const { password } = req.body;
-        if (!password) return res.status(400).json({ error: "Password is required" });
-        
-        await admin.auth().updateUser(targetUid, { password });
+  app.post("/api/admin/users/:uid/reset-password", verifyOwnerOrPlatformAdmin, async (req, res) => {
+    const targetUid = String(req.params.uid || '').trim();
+    const actor = (req as any).user;
 
-        // Audit log in Firestore
-        await admin.firestore().collection('audit_logs').add({
-          action: 'PASSWORD_RESET',
-          adminUid,
-          targetUid,
-          timestamp: new Date().toISOString()
-        });
+    if (!targetUid) {
+      return res.status(400).json({ error: "Target user UID is required." });
+    }
 
-        return res.status(200).json({ message: "Password updated successfully via Admin SDK and audit logged." });
-      } catch (err: any) {
-        console.error("Failed to update user password with Admin SDK:", err);
-        return res.status(500).json({ error: err.message });
+    try {
+      const dbRef = getConfiguredFirestore();
+      const targetDoc = await dbRef.collection('users').doc(targetUid).get();
+      const targetData = targetDoc.exists ? (targetDoc.data() as Record<string, any>) : null;
+
+      const authz = authorizePasswordResetRequest(actor, targetData, req.body?.password);
+      if ('error' in authz) {
+        return res.status(authz.status).json({ error: authz.error });
       }
-    } else {
-      // Mock success for the UI since we cannot actually change Firebase Auth passwords 
-      // without the Admin SDK and a Service Account.
-      return res.status(200).json({ message: "Password reset simulated successfully. Add Firebase Service Account keys to '.env' making it a full version." });
+
+      await admin.auth().updateUser(targetUid, { password: authz.password });
+
+      await dbRef.collection('audit_logs').add({
+        action: 'PASSWORD_RESET',
+        shopId: targetData?.shopId || '',
+        adminUid: actor.uid,
+        targetUid,
+        timestamp: new Date().toISOString()
+      });
+
+      return res.status(200).json({ message: "Password updated successfully via Admin SDK and audit logged." });
+    } catch (err: any) {
+      console.error("Failed to update user password with Admin SDK:", err);
+      return res.status(500).json({ error: "Failed to reset user password." });
     }
   });
 
@@ -319,7 +415,7 @@ async function startServer() {
     }
 
     try {
-      const checkPromise = admin.firestore().listCollections();
+      const checkPromise = getConfiguredFirestore().listCollections();
       const timeoutPromise = new Promise((_, reject) => 
         setTimeout(() => reject(new Error("Firebase readiness timeout")), 2500)
       );
@@ -506,6 +602,10 @@ async function startServer() {
 
       if (!userData) {
         return res.status(403).json({ error: "Forbidden: User profile not found" });
+      }
+
+      if (String(userData.status || 'ACTIVE').toUpperCase() !== 'ACTIVE') {
+        return res.status(403).json({ error: "Forbidden: Account is deactivated" });
       }
 
       const shopId = userData.shopId;
@@ -776,6 +876,10 @@ ${JSON.stringify(shopContext, null, 2)}`;
         return res.status(403).json({ error: "Forbidden: User profile not found" });
       }
 
+      if (String(userData.status || 'ACTIVE').toUpperCase() !== 'ACTIVE') {
+        return res.status(403).json({ error: "Forbidden: Account is deactivated" });
+      }
+
       const shopId = userData.shopId;
       if (!shopId) {
         return res.status(400).json({ error: "Bad Request: User is not associated with any shop" });
@@ -840,12 +944,15 @@ ${JSON.stringify(shopContext, null, 2)}`;
       if (!url || typeof url !== 'string') {
         return res.status(400).json({ error: "Source URL is required." });
       }
+      if (!isValidPublicWebUrl(url)) {
+        return res.status(400).json({ error: "Invalid or restricted URL. Only public HTTP/HTTPS URLs are permitted." });
+      }
 
       const result = await olostepService.scrapeSourceUrl(url, user.shopId);
       return res.status(200).json(result);
     } catch (err: any) {
       console.error("Scrape endpoint error:", err);
-      return res.status(500).json({ error: err?.message || "Internal error during source inspection" });
+      return res.status(500).json({ error: "Internal error during source inspection" });
     }
   });
 

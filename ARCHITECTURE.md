@@ -18,7 +18,7 @@
 - **Olostep Live Supplier Intelligence:** Evidence-based B2B supplier discovery using Olostep Live Web Data API (`/v1/searches`, `/v1/scrapes`, `/v1/answers`), deterministic verification categorization, and an Owner/Manager human approval gate for supplier-product mappings.
 
 ### Historical Evolution Note
-The repository originally evolved from an earlier construction ERP schema (*SiteFlow ERP*). While legacy compatibility records and scripts remain separated (e.g., `legacy_construction_erp/`, `backupService.ts` collection registries, `MAIN_WAREHOUSE` project-key compatibility, and read-only support for legacy `grns` / `vendors`), the active KiranaReorderAgent UI and operational workflows are strictly retail-shop scoped.
+The repository originally evolved from an earlier construction ERP schema (*SiteFlow ERP*). Legacy Construction ERP folders, archive modules, and unreferenced scripts have been removed from the repository, while minimal runtime compatibility bridges (such as `MAIN_WAREHOUSE` project-key compatibility, `backupService.ts` collection registries, and read-only support for legacy `grns` / `vendors`) remain isolated so active KiranaReorderAgent operational workflows stay strictly retail-shop scoped.
 
 ---
 
@@ -187,16 +187,16 @@ sequenceDiagram
 | **Admin & System** | `/users` | `UsersPage` | **Active** — Shop user list, role updates, manual user creation (`/api/admin/users`), password resets |
 | **Admin & System** | `/admin/backup-recovery` | `AdminBackupRecoveryPage` | **Active** — Full JSON backup/export, Safe Merge, Full Restore (`backupService`) |
 | **Admin & System** | `/admin` | `AdminPage` | **Active** — System health card & `demoRequests` management (requires `ADMIN`) |
-| *Direct Route Only* | `/admin/data-recovery`, `/admin/data-management` | `DataRecoveryPage`, `AdminDataManagement` | **Direct Route** — Admin recovery utilities (not linked in `Sidebar.tsx`) |
+| *Direct Route Only* | `/admin/data-recovery` | `DataRecoveryPage` | **Direct Route** — Admin Recycle Bin & recovery utility (not linked in `Sidebar.tsx`) |
 
 ### Removed, Hidden, Separated & Unrouted Modules (Verified)
 
 | Artifact / Feature | Current Architectural Status | Codebase Evidence |
 | :--- | :--- | :--- |
-| **Standalone GRN UI Module** | **Removed from UI & Nav** | No `/grns` route in `App.tsx`, no GRN link in `Sidebar.tsx`. Goods receiving occurs directly inside PO details (`OrdersPage.tsx` -> `GoodsReceiptService.receiveGoods` writing to `goodsReceipts`). Legacy `GRNService` (`grns`) remains read-subscribed by `Dashboard`, `InventoryControl`, `InventoryDashboard`, `BillingPage`, `ReorderRecommendationsPage`, `ReportsPage`, and `ReturnsPage` solely for historical `pendingGRN` and historical PO return eligibility. *(Note: `src/components/DocumentTraceabilityFlow.tsx` retains legacy `navigate('/grns')` calls, which fall back to 404/catch-all.)* |
-| **Purchase Requisitions (PR) UI** | **Removed / Replaced** | No PR page or route in `App.tsx`/`Sidebar.tsx`. Replaced by `ReorderCalculationEngine` + `reorderApprovals` -> PO generation. Referenced only in `backupService.ts`, `accessControlService.ts`, `ProductNameResolver.ts`, and `AdminDataManagement.tsx`. |
+| **Standalone GRN UI Module** | **Removed from UI & Nav** | No `/grns` route in `App.tsx`, no GRN link in `Sidebar.tsx`. Goods receiving occurs directly inside PO details (`OrdersPage.tsx` -> `GoodsReceiptService.receiveGoods` writing to `goodsReceipts`). Legacy `GRNService` (`grns`) remains read-subscribed by `Dashboard`, `InventoryControl`, `InventoryDashboard`, `BillingPage`, `ReorderRecommendationsPage`, `ReportsPage`, and `ReturnsPage` solely for historical `pendingGRN` and historical PO return eligibility. |
+| **Purchase Requisitions (PR) UI** | **Removed / Replaced** | No PR page or route in `App.tsx`/`Sidebar.tsx`. Replaced by `ReorderCalculationEngine` + `reorderApprovals` -> PO generation. Referenced only in `backupService.ts` and `dataProtectionService.ts` collection registries for legacy backup/recycle-bin compatibility. |
 | **AI Inventory Assistant** | **Separated from Core Nav** | Removed from `Sidebar.tsx` and core dashboards. `AiAssistantPage.tsx` remains routed at `/ai-assistant` in `App.tsx` and backed by `POST /api/ai/assistant` in `server.ts` as an optional, read-only explainer if `GEMINI_API_KEY` is provided. |
-| **Legacy Unrouted Pages/Components** | **Unmounted Source Files** | `src/pages/VendorsPage.tsx`, `src/pages/InventoryPage.tsx`, and `src/pages/UserAccessManagementPage.tsx` are not routed in `App.tsx`. `VendorIntelligenceDialog` in `src/pages/ProductsPage.tsx` (line 38) is an unused import; active supplier discovery uses `SupplierIntelligenceModal`. |
+| **Legacy Unrouted Compatibility Files** | **Retained for Test/Import Compatibility** | `src/pages/VendorsPage.tsx` and `src/pages/InventoryPage.tsx` are unrouted in `App.tsx` (superseded by `SuppliersPage.tsx` and `InventoryDashboard.tsx`) but retained because `src/__tests__/bulkImportAndRestoration.test.ts` statically verifies their tenant-scoped subscriptions. Legacy Construction ERP pages/components (`UserAccessManagementPage`, `AdminDataManagement`, `DocumentTraceabilityFlow`, `VendorIntelligenceDialog`, `SearchableMaterialSelector`, `accessControlService`, `migrationService`, `ProductNameResolver`, `notificationAndAuditService`) have been removed. |
 
 ---
 

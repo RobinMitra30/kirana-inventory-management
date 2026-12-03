@@ -27,9 +27,12 @@ export default tseslint.config(
     },
   },
   {
-    files: ['firestore.rules', 'DRAFT_firestore.rules'],
+    files: ['**/*.rules', 'firestore.rules', 'DRAFT_firestore.rules'],
     plugins: {
       '@firebase/security-rules': firebaseRulesPlugin,
+    },
+    languageOptions: {
+      parser: firebaseRulesPlugin.parser,
     },
     rules: {
       ...firebaseRulesPlugin.configs['flat/recommended'].rules,

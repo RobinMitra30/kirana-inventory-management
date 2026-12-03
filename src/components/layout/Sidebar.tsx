@@ -73,8 +73,8 @@ const navigation = [
     roles: [UserRole.ADMIN, UserRole.OWNER],
     children: [
       { name: 'Users & Team', href: '/users', icon: Users, roles: [UserRole.ADMIN, UserRole.OWNER] },
-      { name: 'Data Backup & Recovery', href: '/admin/backup-recovery', icon: DatabaseBackup, roles: [UserRole.ADMIN, UserRole.OWNER] },
-      { name: 'Access Control', href: '/admin', icon: ShieldCheck, roles: [UserRole.ADMIN, UserRole.OWNER] },
+      { name: 'Data Backup & Recovery', href: '/admin/backup-recovery', icon: DatabaseBackup, roles: [UserRole.ADMIN] },
+      { name: 'Access Control', href: '/admin', icon: ShieldCheck, roles: [UserRole.ADMIN] },
     ]
   },
 ];

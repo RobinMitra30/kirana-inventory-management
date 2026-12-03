@@ -15,7 +15,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
-    "test": "tsx src/__tests__/env.test.ts && tsx src/__tests__/health.test.ts && tsx src/__tests__/kirana.test.ts && tsx src/__tests__/posInvoicePdf.test.ts && tsx src/__tests__/supplierIntelligence.test.ts && tsx src/__tests__/phase5Remediation.test.ts && tsx src/__tests__/bulkImportAndRestoration.test.ts && tsx src/__tests__/returnsManagement.test.ts && tsx src/__tests__/supplierStatusLifecycle.test.ts"
+    "test": "tsx src/__tests__/env.test.ts && tsx src/__tests__/health.test.ts && tsx src/__tests__/kirana.test.ts && tsx src/__tests__/posInvoicePdf.test.ts && tsx src/__tests__/supplierIntelligence.test.ts && tsx src/__tests__/phase5Remediation.test.ts && tsx src/__tests__/bulkImportAndRestoration.test.ts && tsx src/__tests__/returnsManagement.test.ts && tsx src/__tests__/supplierStatusLifecycle.test.ts && tsx src/__tests__/securityAudit.test.ts",
+    "test:rules": "firebase emulators:exec --only firestore \"npx tsx tests/firestore.rules.test.ts\""
   },
   "dependencies": {
     "@base-ui/react": "^1.4.1",
@@ -57,6 +58,7 @@
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "@firebase/rules-unit-testing": "^5.0.0",
     "@types/cors": "^2.8.19",
     "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",

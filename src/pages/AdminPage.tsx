@@ -56,18 +56,19 @@ export default function AdminPage() {
     );
   });
 
-  const elevateToAdmin = async () => {
-    if (!user) return;
-    try {
-      await updateDoc(doc(db, 'users', user.uid), {
-        role: UserRole.ADMIN
-      });
-      toast.success('Your account has been elevated to ADMIN. Please refresh the page.');
-    } catch (err) {
-      console.error(err);
-      toast.error('Elevation failed');
-    }
-  };
+  if (profile?.role !== UserRole.ADMIN) {
+    return (
+      <div className="flex flex-col items-center justify-center h-[60vh] space-y-4">
+        <div className="w-16 h-16 bg-red-100 rounded-2xl flex items-center justify-center text-red-600">
+          <Shield className="w-8 h-8" />
+        </div>
+        <h1 className="text-2xl font-bold text-slate-900">Access Restricted</h1>
+        <p className="text-slate-500 text-sm text-center max-w-md">
+          Platform Administration is restricted strictly to authorized Platform ADMIN accounts.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-8">

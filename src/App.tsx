@@ -89,7 +89,6 @@ const UsersPage = lazyWithRetry(() => import('./pages/UsersPage'), 'UsersPage');
 const AdminPage = lazyWithRetry(() => import('./pages/AdminPage'), 'AdminPage');
 const AdminBackupRecoveryPage = lazyWithRetry(() => import('./pages/AdminBackupRecoveryPage'), 'AdminBackupRecoveryPage');
 const DataRecoveryPage = lazyWithRetry(() => import('./pages/DataRecoveryPage'), 'DataRecoveryPage');
-const AdminDataManagement = lazyWithRetry(() => import('./pages/AdminDataManagement'), 'AdminDataManagement');
 const BillingPage = lazyWithRetry(() => import('./pages/BillingPage'), 'BillingPage');
 const SalesHistoryPage = lazyWithRetry(() => import('./pages/SalesHistoryPage'), 'SalesHistoryPage');
 const SalesReturnsPage = lazyWithRetry(() => import('./pages/SalesReturnsPage'), 'SalesReturnsPage');
@@ -189,7 +188,6 @@ export default function App() {
                         <Route path="/admin" element={<AdminPage />} />
                         <Route path="/admin/backup-recovery" element={<AdminBackupRecoveryPage />} />
                         <Route path="/admin/data-recovery" element={<DataRecoveryPage />} />
-                        <Route path="/admin/data-management" element={<AdminDataManagement />} />
                         <Route path="*" element={<div>404 Not Found</div>} />
                       </Routes>
                     </Suspense>

@@ -78,36 +78,58 @@ export default function UsersPage() {
     status: 'active'
   });
 
+  const isPlatformAdmin = currentUserProfile?.role === UserRole.ADMIN;
+
   useEffect(() => {
-    const unsubUsers = UserService.subscribe(data => {
-      setUsers(data);
+    if (!isOwnerOrAdmin) {
+      setUsers([]);
       setIsLoading(false);
-    });
+      return;
+    }
+    const unsubUsers = UserService.subscribe(
+      data => {
+        setUsers(data);
+        setIsLoading(false);
+      },
+      { shopId, isPlatformAdmin }
+    );
     return () => {
       unsubUsers();
     };
-  }, []);
+  }, [shopId, isPlatformAdmin, isOwnerOrAdmin]);
 
-  // Tenant isolation: filter users by current shopId unless platform ADMIN
+  // Tenant isolation: filter users strictly by current shopId unless platform ADMIN
   const tenantUsers = useMemo(() => {
-    if (currentUserProfile?.role === UserRole.ADMIN) return users;
-    return users.filter(u => !u.shopId || u.shopId === shopId);
-  }, [users, shopId, currentUserProfile?.role]);
+    if (isPlatformAdmin) return users;
+    return users.filter(u => Boolean(u.shopId) && u.shopId === shopId);
+  }, [users, shopId, isPlatformAdmin]);
 
-  const handleUpdateRole = async (uid: string, newRole: UserRole) => {
+  const handleUpdateRole = async (targetUser: UserProfile, newRole: UserRole) => {
+    if (!isPlatformAdmin && targetUser.role === UserRole.ADMIN) {
+      toast.error('Cannot modify a Platform Admin account.');
+      return;
+    }
     try {
-      await UserService.updateRole(uid, newRole);
+      await UserService.updateRole(targetUser.uid, newRole);
       toast.success(`Shop membership role updated to ${newRole}`);
     } catch (error) {
       toast.error('Failed to update shop role');
     }
   };
 
-  const handleToggleStatus = async (user: UserProfile) => {
-    const currentStatus = (user as any).status || 'active';
-    const newStatus = currentStatus === 'active' ? 'inactive' : 'active';
+  const handleToggleStatus = async (targetUser: UserProfile) => {
+    if (targetUser.uid === currentUserProfile?.uid) {
+      toast.error('You cannot deactivate your own active session account.');
+      return;
+    }
+    if (!isPlatformAdmin && targetUser.role === UserRole.ADMIN) {
+      toast.error('Cannot modify a Platform Admin account.');
+      return;
+    }
+    const currentStatus = String((targetUser as any).status || 'ACTIVE').toUpperCase();
+    const newStatus: 'ACTIVE' | 'INACTIVE' = currentStatus === 'INACTIVE' ? 'ACTIVE' : 'INACTIVE';
     try {
-      await UserService.updateRole(user.uid, user.role as UserRole); // or status update if supported
+      await UserService.updateStatus(targetUser.uid, newStatus);
       toast.success(`User status updated to ${newStatus}`);
     } catch (error) {
       toast.error('Failed to update user status');
@@ -117,6 +139,10 @@ export default function UsersPage() {
   const handleCreateUser = async () => {
     if (!newUserInfo.name || !newUserInfo.username || !newUserInfo.password) {
       toast.error("Please fill in all required fields");
+      return;
+    }
+    if (newUserInfo.password.length < 8) {
+      toast.error("Password must be at least 8 characters long");
       return;
     }
 
@@ -162,6 +188,10 @@ export default function UsersPage() {
 
   const handleResetPasswordSubmit = async () => {
     if (!selectedUserForReset || !newPassword) return;
+    if (newPassword.length < 8) {
+      toast.error("New password must be at least 8 characters long");
+      return;
+    }
     
     setIsCreating(true);
     try {
@@ -336,7 +366,7 @@ export default function UsersPage() {
                   <SelectItem value={UserRole.OWNER}>Owner</SelectItem>
                   <SelectItem value={UserRole.MANAGER}>Manager</SelectItem>
                   <SelectItem value={UserRole.STAFF}>Staff</SelectItem>
-                  <SelectItem value={UserRole.ADMIN}>Platform Admin</SelectItem>
+                  {isPlatformAdmin && <SelectItem value={UserRole.ADMIN}>Platform Admin</SelectItem>}
                 </SelectContent>
               </Select>
             </div>
@@ -399,10 +429,15 @@ export default function UsersPage() {
                           </Badge>
                         </td>
                         <td className="px-6 py-4">
-                          <div className={cn("inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold", (user as any).status === 'inactive' ? 'bg-rose-50 text-rose-700' : 'bg-emerald-50 text-emerald-700')}>
-                            {(user as any).status === 'inactive' ? <XCircle className="w-3.5 h-3.5" /> : <UserCheck className="w-3.5 h-3.5" />}
-                            {(user as any).status === 'inactive' ? 'Inactive' : 'Active'}
-                          </div>
+                          {(() => {
+                            const isInactive = String((user as any).status || 'ACTIVE').toUpperCase() === 'INACTIVE';
+                            return (
+                              <div className={cn("inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold", isInactive ? 'bg-rose-50 text-rose-700' : 'bg-emerald-50 text-emerald-700')}>
+                                {isInactive ? <XCircle className="w-3.5 h-3.5" /> : <UserCheck className="w-3.5 h-3.5" />}
+                                {isInactive ? 'Inactive' : 'Active'}
+                              </div>
+                            );
+                          })()}
                         </td>
                         <td className="px-6 py-4">
                           <div className="text-xs text-slate-500 flex items-center gap-1 font-mono">
@@ -422,19 +457,19 @@ export default function UsersPage() {
                                 Assign Retail Role
                               </DropdownMenuItem>
                               <DropdownMenuItem 
-                                onClick={() => handleUpdateRole(user.uid, UserRole.OWNER)}
+                                onClick={() => handleUpdateRole(user, UserRole.OWNER)}
                                 className={cn("text-xs font-semibold", user.role === UserRole.OWNER && "bg-teal-50 text-teal-700")}
                               >
                                 <Shield className="w-3.5 h-3.5 mr-2 text-teal-600" /> Owner
                               </DropdownMenuItem>
                               <DropdownMenuItem 
-                                onClick={() => handleUpdateRole(user.uid, UserRole.MANAGER)}
+                                onClick={() => handleUpdateRole(user, UserRole.MANAGER)}
                                 className={cn("text-xs font-semibold", user.role === UserRole.MANAGER && "bg-blue-50 text-blue-700")}
                               >
                                 <Shield className="w-3.5 h-3.5 mr-2 text-blue-600" /> Manager
                               </DropdownMenuItem>
                               <DropdownMenuItem 
-                                onClick={() => handleUpdateRole(user.uid, UserRole.STAFF)}
+                                onClick={() => handleUpdateRole(user, UserRole.STAFF)}
                                 className={cn("text-xs font-semibold", user.role === UserRole.STAFF && "bg-slate-50 text-slate-700")}
                               >
                                 <Shield className="w-3.5 h-3.5 mr-2 text-slate-600" /> Staff
@@ -454,7 +489,7 @@ export default function UsersPage() {
                                 className="text-xs font-semibold text-rose-700 focus:text-rose-700"
                               >
                                 <XCircle className="w-3.5 h-3.5 mr-2" />
-                                {(user as any).status === 'inactive' ? 'Activate Account' : 'Deactivate Account'}
+                                {String((user as any).status || 'ACTIVE').toUpperCase() === 'INACTIVE' ? 'Activate Account' : 'Deactivate Account'}
                               </DropdownMenuItem>
                             </DropdownMenuContent>
                           </DropdownMenu>
@@ -500,9 +535,9 @@ export default function UsersPage() {
                             <DropdownMenuItem className="text-[10px] font-bold text-slate-400 uppercase tracking-widest pointer-events-none px-3 py-1.5">
                               Assign Retail Role
                             </DropdownMenuItem>
-                            <DropdownMenuItem onClick={() => handleUpdateRole(user.uid, UserRole.OWNER)} className="text-xs font-semibold">Owner</DropdownMenuItem>
-                            <DropdownMenuItem onClick={() => handleUpdateRole(user.uid, UserRole.MANAGER)} className="text-xs font-semibold">Manager</DropdownMenuItem>
-                            <DropdownMenuItem onClick={() => handleUpdateRole(user.uid, UserRole.STAFF)} className="text-xs font-semibold">Staff</DropdownMenuItem>
+                            <DropdownMenuItem onClick={() => handleUpdateRole(user, UserRole.OWNER)} className="text-xs font-semibold">Owner</DropdownMenuItem>
+                            <DropdownMenuItem onClick={() => handleUpdateRole(user, UserRole.MANAGER)} className="text-xs font-semibold">Manager</DropdownMenuItem>
+                            <DropdownMenuItem onClick={() => handleUpdateRole(user, UserRole.STAFF)} className="text-xs font-semibold">Staff</DropdownMenuItem>
                             <DropdownMenuSeparator />
                             <DropdownMenuItem 
                               className="text-xs font-semibold text-teal-700"
@@ -514,7 +549,7 @@ export default function UsersPage() {
                               Reset Password
                             </DropdownMenuItem>
                             <DropdownMenuItem onClick={() => handleToggleStatus(user)} className="text-xs font-semibold text-rose-700">
-                              {(user as any).status === 'inactive' ? 'Activate Account' : 'Deactivate Account'}
+                              {String((user as any).status || 'ACTIVE').toUpperCase() === 'INACTIVE' ? 'Activate Account' : 'Deactivate Account'}
                             </DropdownMenuItem>
                           </DropdownMenuContent>
                         </DropdownMenu>
@@ -524,10 +559,15 @@ export default function UsersPage() {
                        <Badge variant="outline" className={cn("px-2 py-0.5 rounded-lg font-bold text-[10px] uppercase", getRoleBadgeColor(user.role))}>
                          {user.role}
                        </Badge>
-                       <div className={cn("flex items-center gap-1.5 text-xs font-bold", (user as any).status === 'inactive' ? 'text-rose-600' : 'text-emerald-600')}>
-                         {(user as any).status === 'inactive' ? <XCircle className="w-3.5 h-3.5" /> : <UserCheck className="w-3.5 h-3.5" />}
-                         {(user as any).status === 'inactive' ? 'Inactive' : 'Active'}
-                       </div>
+                       {(() => {
+                         const isInactive = String((user as any).status || 'ACTIVE').toUpperCase() === 'INACTIVE';
+                         return (
+                           <div className={cn("flex items-center gap-1.5 text-xs font-bold", isInactive ? 'text-rose-600' : 'text-emerald-600')}>
+                             {isInactive ? <XCircle className="w-3.5 h-3.5" /> : <UserCheck className="w-3.5 h-3.5" />}
+                             {isInactive ? 'Inactive' : 'Active'}
+                           </div>
+                         );
+                       })()}
                     </div>
                     
                     <div className="flex justify-between items-center text-xs text-slate-400 font-mono pt-1">

@@ -2803,6 +2803,7 @@ export default function OrdersPage() {
                                   
                                   // Record to central log audits
                                   addDoc(collection(db, 'auditLogs'), {
+                                      shopId: activePo.shopId || profile?.shopId || '',
                                       action: 'PRICE_VERIFICATION_APPROVED',
                                       poId: activePo.id,
                                       poNumber: activePo.poNumber,

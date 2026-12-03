@@ -35,8 +35,6 @@ import { BulkUploadDialog } from '@/components/BulkUploadDialog';
 import { useAuth } from '@/lib/auth-context';
 import { DeleteConfirmModal } from '@/components/data-protection/DeleteConfirmModal';
 
-import { VendorIntelligenceDialog } from '@/components/VendorIntelligenceDialog';
-
 export default function ProductsPage() {
   const { profile, shop, loading: authLoading } = useAuth();
   const shopId = profile?.shopId || shop?.shopId || '';

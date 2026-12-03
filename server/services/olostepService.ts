@@ -9,6 +9,7 @@ import {
   Supplier,
   SupplierProductMapping
 } from '../../src/types';
+import { isValidPublicWebUrl } from '../security/securityHelpers';
 
 export interface OlostepResearchInput {
   shopId: string;
@@ -89,16 +90,10 @@ export function sanitizeWebString(input: any): string {
 }
 
 /**
- * Validates whether a URL is a legitimate public web source.
+ * Validates whether a URL is a legitimate public web source (blocking private/loopback/metadata IPs).
  */
 export function isValidWebSourceUrl(urlStr: string): boolean {
-  if (!urlStr || typeof urlStr !== 'string') return false;
-  try {
-    const parsed = new URL(urlStr);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
+  return isValidPublicWebUrl(urlStr);
 }
 
 /**

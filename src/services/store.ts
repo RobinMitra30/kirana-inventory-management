@@ -35,7 +35,7 @@ import {
   buildReconciliationPlan,
   ReconciliationPreviewReport
 } from '../utils/inventory';
-import { OperationType, Product, Project, Vendor, Stock, PurchaseOrder, POApprovalEvent, GRN, GRNLineItem, DailyReport, SiteTask, StockMovement, MovementType, UserProfile, UserRole, ReturnToStore, ReturnToVendor, ProjectReturn, ProjectIssue, MAIN_WAREHOUSE_PROJECT_ID, MDMCategory, MDMSubcategory, MDMMaterialType, MDMUOM, MDMSize, DCType, DCStatus, DeliveryChallan, VendorDeliveryDocument, PaymentRecord, VirtualWarehouseReceipt, PODeletionAudit, Supplier, SupplierProductMapping, SalesImport, SalesRecord, ImportRowError, ReorderApprovalRecord, GoodsReceipt, GoodsReceiptLineItem, AuditLogEvent, ShopNotification, SalesInvoice, SalesReturn, SalesInvoiceLineItem } from '../types';
+import { OperationType, Product, Project, Vendor, Stock, PurchaseOrder, POApprovalEvent, GRN, GRNLineItem, StockMovement, MovementType, UserProfile, UserRole, ReturnToStore, ReturnToVendor, ProjectReturn, ProjectIssue, MAIN_WAREHOUSE_PROJECT_ID, MDMCategory, MDMSubcategory, MDMMaterialType, MDMUOM, MDMSize, DCStatus, DeliveryChallan, VendorDeliveryDocument, PaymentRecord, VirtualWarehouseReceipt, PODeletionAudit, Supplier, SupplierProductMapping, SalesImport, SalesRecord, ImportRowError, ReorderApprovalRecord, GoodsReceipt, GoodsReceiptLineItem, AuditLogEvent, ShopNotification, SalesInvoice, SalesReturn, SalesInvoiceLineItem } from '../types';
 import {
   assertAuthorizedMappingAccess,
   validateAndNormalizeMappingInput,
@@ -462,7 +462,11 @@ export const ProductService = {
   },
   update: async (id: string, product: Partial<Product>) => {
     try {
-      await updateDoc(doc(db, 'products', id), cleanObject(product));
+      const { shopId: _ignoredShopId, ...safeProduct } = product as any;
+      await updateDoc(doc(db, 'products', id), cleanObject({
+        ...safeProduct,
+        updatedAt: new Date().toISOString()
+      }));
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `products/${id}`);
     }
@@ -481,8 +485,9 @@ export const ProductService = {
       });
 
       try {
-        await addDoc(collection(db, 'auditLogs'), {
+        await addDoc(collection(db, 'auditLogs'), cleanObject({
           timestamp: new Date().toISOString(),
+          shopId: user?.shopId || '',
           userId: user?.uid || 'user',
           userName: user?.name || 'User',
           action: 'PRODUCT_DELETED',
@@ -490,7 +495,7 @@ export const ProductService = {
           recordId: id,
           reason,
           details: `Product ${id} moved to Recycle Bin.`
-        });
+        }));
       } catch (_) {}
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `products/${id}`);
@@ -518,238 +523,6 @@ export const ProductService = {
   }
 };
 
-async function createDPRStockMovements(reportId: string, report: Omit<DailyReport, 'id' | 'createdAt' | 'updatedAt'>) {
-  if (!report.stockDetails || report.stockDetails.length === 0) return;
-  
-  for (const item of report.stockDetails) {
-    const usedQty = Number(item.usedQuantity) || 0;
-    const receivedQty = Number(item.receivedQuantity) || 0;
-    
-    if (usedQty <= 0 && receivedQty <= 0) continue;
-
-    let product: Product | null = null;
-    try {
-      const pSnap = await getDoc(doc(db, 'products', item.productId));
-      if (pSnap.exists()) {
-        product = pSnap.data() as Product;
-      }
-    } catch (e) {
-      console.error("Failed to fetch product for DPR stock movement", e);
-    }
-
-    let project: Project | null = null;
-    try {
-      const projSnap = await getDoc(doc(db, 'projects', report.projectId));
-      if (projSnap.exists()) {
-        project = projSnap.data() as Project;
-      }
-    } catch (e) {
-      console.error("Failed to fetch project for DPR stock movement", e);
-    }
-
-    if (usedQty > 0) {
-      const movementRef = doc(collection(db, 'stockMovements'));
-      await setDoc(movementRef, cleanObject({
-        id: movementRef.id,
-        productId: item.productId,
-        productName: product?.name || 'Unknown Material',
-        uom: product?.uom || (product as any)?.unit || 'Unit',
-        size: product?.size || '',
-        sku: product?.sku || 'N/A',
-        projectId: report.projectId,
-        projectName: project?.name || report.projectName || 'Construction Site',
-        type: MovementType.CONSUMPTION,
-        quantity: usedQty,
-        currentStock: 0,
-        userId: report.supervisorId,
-        userName: report.supervisorName || 'Supervisor',
-        referenceId: reportId,
-        referenceType: 'DAILY_REPORT',
-        unitCost: product?.unitPrice || 0,
-        remarks: `Daily Report Consumption: ${usedQty} units used`,
-        createdAt: new Date().toISOString()
-      }));
-    }
-
-    if (receivedQty > 0) {
-      const movementRef = doc(collection(db, 'stockMovements'));
-      await setDoc(movementRef, cleanObject({
-        id: movementRef.id,
-        productId: item.productId,
-        productName: product?.name || 'Unknown Material',
-        uom: product?.uom || (product as any)?.unit || 'Unit',
-        size: product?.size || '',
-        sku: product?.sku || 'N/A',
-        projectId: report.projectId,
-        projectName: project?.name || report.projectName || 'Construction Site',
-        type: MovementType.STOCK_IN,
-        quantity: receivedQty,
-        currentStock: 0,
-        userId: report.supervisorId,
-        userName: report.supervisorName || 'Supervisor',
-        referenceId: reportId,
-        referenceType: 'DAILY_REPORT',
-        unitCost: product?.unitPrice || 0,
-        remarks: `Daily Report Receipt: ${receivedQty} units received`,
-        createdAt: new Date().toISOString()
-      }));
-    }
-  }
-}
-
-async function removeDPRStockMovements(reportId: string) {
-  try {
-    const q = query(collection(db, 'stockMovements'), where('referenceId', '==', reportId));
-    const snap = await getDocs(q);
-    const deletePromises = snap.docs.map(d => deleteDoc(d.ref));
-    await Promise.all(deletePromises);
-  } catch (e) {
-    console.error("Failed to remove DPR stock movements", e);
-  }
-}
-
-export const ProgressService = {
-  subscribe: (callback: (reports: DailyReport[]) => void) => {
-    return onSnapshot(collection(db, 'dailyReports'), (snapshot) => {
-      const active = snapshot.docs
-        .map(d => ({ id: d.id, ...d.data() } as DailyReport))
-        .filter((r: any) => !r.isDeleted);
-      callback(active);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'dailyReports'));
-  },
-  add: async (report: Omit<DailyReport, 'id' | 'createdAt' | 'updatedAt'>) => {
-    try {
-      const docRef = await addDoc(collection(db, 'dailyReports'), cleanObject({
-        ...report,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
-      }));
-      await createDPRStockMovements(docRef.id, report);
-      return docRef.id;
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'dailyReports');
-      throw err;
-    }
-  },
-  update: async (id: string, report: Partial<DailyReport>) => {
-    try {
-      await removeDPRStockMovements(id);
-      
-      const docRef = doc(db, 'dailyReports', id);
-      const snap = await getDoc(docRef);
-      if (!snap.exists()) throw new Error("Daily Report not found");
-      const existing = snap.data() as DailyReport;
-      
-      const merged = { ...existing, ...report };
-      
-      await updateDoc(docRef, cleanObject({
-        ...report,
-        updatedAt: new Date().toISOString()
-      }));
-
-      if (merged.stockDetails) {
-        await createDPRStockMovements(id, {
-          projectId: merged.projectId,
-          projectName: merged.projectName,
-          siteInchargeName: merged.siteInchargeName,
-          date: merged.date,
-          supervisorId: merged.supervisorId,
-          supervisorName: merged.supervisorName,
-          stockDetails: merged.stockDetails,
-          workDetails: merged.workDetails || [],
-          workTimelines: merged.workTimelines || [],
-          workerDetails: merged.workerDetails || [],
-          issues: merged.issues || '',
-          photoUrls: merged.photoUrls || [],
-          signature: merged.signature || '',
-          status: merged.status
-        });
-      }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `dailyReports/${id}`);
-      throw err;
-    }
-  },
-  delete: async (id: string, reason = 'Moved to Recycle Bin', user?: any) => {
-    try {
-      // ENTERPRISE DATA PROTECTION: Deleting DPR must NOT delete inventory stock movements
-      await updateDoc(doc(db, 'dailyReports', id), {
-        isDeleted: true,
-        deletedAt: new Date().toISOString(),
-        deletedBy: user?.uid || 'user',
-        deletedByName: user?.name || user?.email || 'User',
-        deleteReason: reason,
-        originalCollection: 'dailyReports',
-        originalDocumentId: id,
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `dailyReports/${id}`);
-      throw err;
-    }
-  },
-  updateStatus: async (id: string, status: DailyReport['status']) => {
-    try {
-      await updateDoc(doc(db, 'dailyReports', id), {
-        status,
-        updatedAt: new Date().toISOString()
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `dailyReports/${id}`);
-    }
-  }
-};
-
-export const TaskService = {
-  subscribe: (callback: (tasks: SiteTask[]) => void) => {
-    return onSnapshot(collection(db, 'siteTasks'), (snapshot) => {
-      const active = snapshot.docs
-        .map(d => ({ id: d.id, ...d.data() } as SiteTask))
-        .filter((t: any) => !t.isDeleted);
-      callback(active);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'siteTasks'));
-  },
-  add: async (task: Omit<SiteTask, 'id'>) => {
-    try {
-      await addDoc(collection(db, 'siteTasks'), cleanObject({
-        ...task,
-        createdAt: new Date().toISOString()
-      }));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'siteTasks');
-    }
-  },
-  updateStatus: async (id: string, status: SiteTask['status']) => {
-    try {
-      await updateDoc(doc(db, 'siteTasks', id), { status });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `siteTasks/${id}`);
-    }
-  },
-  update: async (id: string, task: Partial<SiteTask>) => {
-    try {
-      await updateDoc(doc(db, 'siteTasks', id), cleanObject(task));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `siteTasks/${id}`);
-    }
-  },
-  remove: async (id: string, reason = 'Moved to Recycle Bin', user?: any) => {
-    try {
-      // ENTERPRISE DATA PROTECTION: Soft delete
-      await updateDoc(doc(db, 'siteTasks', id), {
-        isDeleted: true,
-        deletedAt: new Date().toISOString(),
-        deletedBy: user?.uid || 'user',
-        deletedByName: user?.name || user?.email || 'User',
-        deleteReason: reason,
-        originalCollection: 'siteTasks',
-        originalDocumentId: id,
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `siteTasks/${id}`);
-    }
-  }
-};
-
 export const POService = {
   subscribe: (callback: (orders: PurchaseOrder[]) => void, options?: SubscriptionOptions) => {
     return subscribeCollectionWithShopFallback<PurchaseOrder>(
@@ -773,8 +546,9 @@ export const POService = {
   },
   update: async (id: string, updates: Partial<PurchaseOrder>) => {
     try {
+      const { shopId: _ignoredShopId, ...safeUpdates } = updates as any;
       await updateDoc(doc(db, 'purchaseOrders', id), cleanObject({
-        ...updates,
+        ...safeUpdates,
         updatedAt: new Date().toISOString()
       }));
     } catch (err) {
@@ -1994,16 +1768,47 @@ export const VirtualWarehouseReceiptService = {
 };
 
 export const UserService = {
-  subscribe: (callback: (users: UserProfile[]) => void) => {
-    return onSnapshot(collection(db, 'users'), (snapshot) => {
+  subscribe: (
+    callback: (users: UserProfile[]) => void,
+    options?: { shopId?: string; isPlatformAdmin?: boolean }
+  ) => {
+    if (options?.isPlatformAdmin) {
+      return onSnapshot(collection(db, 'users'), (snapshot) => {
+        callback(snapshot.docs.map(d => ({ ...d.data() } as UserProfile)));
+      }, (err) => handleFirestoreError(err, OperationType.LIST, 'users'));
+    }
+
+    const cleanShopId = String(options?.shopId || '').trim();
+    if (!cleanShopId) {
+      callback([]);
+      return () => {};
+    }
+
+    const q = query(collection(db, 'users'), where('shopId', '==', cleanShopId));
+    return onSnapshot(q, (snapshot) => {
       callback(snapshot.docs.map(d => ({ ...d.data() } as UserProfile)));
     }, (err) => handleFirestoreError(err, OperationType.LIST, 'users'));
   },
   updateRole: async (uid: string, role: UserRole) => {
     try {
-      await updateDoc(doc(db, 'users', uid), { role });
+      await updateDoc(doc(db, 'users', uid), {
+        role,
+        updatedAt: new Date().toISOString()
+      });
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
+      throw err;
+    }
+  },
+  updateStatus: async (uid: string, status: 'ACTIVE' | 'INACTIVE') => {
+    try {
+      await updateDoc(doc(db, 'users', uid), {
+        status,
+        updatedAt: new Date().toISOString()
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
+      throw err;
     }
   },
   updateAssignedProjects: async (uid: string, projectIds: string[]) => {
@@ -4144,154 +3949,6 @@ export const MDMService = {
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'material_sizes');
       throw err;
-    }
-  }
-};
-
-export const DeliveryChallanService = {
-  subscribe: (callback: (challans: DeliveryChallan[]) => void) => {
-    return onSnapshot(collection(db, 'deliveryChallans'), (snapshot) => {
-      const active = snapshot.docs
-        .map(d => ({ id: d.id, ...d.data() } as DeliveryChallan))
-        .filter((c: any) => !c.isDeleted);
-      callback(active);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'deliveryChallans'));
-  },
-  add: async (challan: Omit<DeliveryChallan, 'id'>) => {
-    try {
-      const docRef = await addDoc(collection(db, 'deliveryChallans'), cleanObject({
-        ...challan,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
-      }));
-
-      // SYNC: When Delivery Challan is generated:
-      // Warehouse: Decrease Available Stock, Increase Issued Qty, Increase In Transit Qty
-      // Site Inventory remains UNCHANGED.
-      if (challan.items && challan.items.length > 0) {
-        const sourceProjId = challan.source || MAIN_WAREHOUSE_PROJECT_ID;
-        for (const item of challan.items) {
-          if (!item.productId) continue;
-          const whStockId = `${sourceProjId}_${item.productId}`;
-          const whStockRef = doc(db, 'stocks', whStockId);
-          const whStockSnap = await getDoc(whStockRef);
-
-          if (whStockSnap.exists()) {
-            const whData = whStockSnap.data();
-            const currQty = whData.quantity ?? whData.physicalStock ?? 0;
-            const currAvailable = whData.availableStock ?? currQty;
-            const currIssued = whData.issuedQty ?? 0;
-            const currInTransit = whData.inTransitQty ?? 0;
-
-            const dispatchQty = item.quantity || 0;
-            const newAvailable = Math.max(0, currAvailable - dispatchQty);
-            const newIssued = currIssued + dispatchQty;
-            const newInTransit = currInTransit + dispatchQty;
-            const newQty = Math.max(0, currQty - dispatchQty);
-
-            await setDoc(whStockRef, cleanObject({
-              quantity: newQty,
-              physicalStock: newQty,
-              availableStock: newAvailable,
-              issuedQty: newIssued,
-              inTransitQty: newInTransit,
-              inventoryValue: newQty * (whData.unitCost || 0),
-              lastUpdated: new Date().toISOString()
-            }), { merge: true });
-
-            // Log Stock Movement for DC Dispatch / In-Transit
-            await addDoc(collection(db, 'stockMovements'), cleanObject({
-              productId: item.productId,
-              productName: item.productName || item.productId,
-              projectId: sourceProjId,
-              type: MovementType.ISSUE_TO_SITE,
-              quantity: -dispatchQty,
-              currentStock: newQty,
-              userId: challan.createdBy || 'System',
-              userName: challan.createdBy || 'System',
-              referenceId: docRef.id,
-              referenceType: 'DELIVERY_CHALLAN',
-              referenceNumber: challan.dcNumber,
-              destinationProjectId: challan.projectId,
-              remarks: `Delivery Challan #${challan.dcNumber} generated. Available Stock reduced by ${dispatchQty}, Issued Qty +${dispatchQty}, In-Transit Qty +${dispatchQty}.`,
-              createdAt: new Date().toISOString()
-            }));
-          }
-        }
-      }
-
-      return docRef.id;
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'deliveryChallans');
-      throw err;
-    }
-  },
-  update: async (id: string, challan: Partial<DeliveryChallan>) => {
-    try {
-      await updateDoc(doc(db, 'deliveryChallans', id), cleanObject({
-        ...challan,
-        updatedAt: new Date().toISOString()
-      }));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `deliveryChallans/${id}`);
-      throw err;
-    }
-  },
-  delete: async (id: string, reason = 'Moved to Recycle Bin', user?: any) => {
-    try {
-      // ENTERPRISE DATA PROTECTION: Soft delete
-      await updateDoc(doc(db, 'deliveryChallans', id), {
-        isDeleted: true,
-        deletedAt: new Date().toISOString(),
-        deletedBy: user?.uid || 'user',
-        deletedByName: user?.name || user?.email || 'User',
-        deleteReason: reason,
-        originalCollection: 'deliveryChallans',
-        originalDocumentId: id,
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `deliveryChallans/${id}`);
-      throw err;
-    }
-  },
-  generateNextNumber: async (type: DCType): Promise<string> => {
-    try {
-      const snap = await getDocs(collection(db, 'deliveryChallans'));
-      const challans = snap.docs.map(d => d.data() as DeliveryChallan);
-      
-      let prefix = 'IDC';
-      if (type === DCType.INTERNAL) prefix = 'IDC';
-      else if (type === DCType.VENDOR) prefix = 'VDC';
-      else if (type === DCType.VENDOR_RETURN || type === DCType.RETURN) prefix = 'RDC';
-      else if (type === DCType.TRANSFER) prefix = 'TPC';
-
-      const year = '2026';
-      
-      // Filter for prefix and year
-      const matchingChallans = challans.filter(c => c.dcNumber && c.dcNumber.startsWith(`${prefix}-${year}-`));
-      
-      let maxNum = 0;
-      matchingChallans.forEach(c => {
-        const parts = c.dcNumber.split('-');
-        if (parts.length === 3) {
-          const num = parseInt(parts[2], 10);
-          if (!isNaN(num) && num > maxNum) {
-            maxNum = num;
-          }
-        }
-      });
-      
-      const nextNum = maxNum + 1;
-      const formattedNum = String(nextNum).padStart(5, '0');
-      return `${prefix}-${year}-${formattedNum}`;
-    } catch (err) {
-      console.error("Error generating next DC number", err);
-      let prefix = 'IDC';
-      if (type === DCType.INTERNAL) prefix = 'IDC';
-      else if (type === DCType.VENDOR) prefix = 'VDC';
-      else if (type === DCType.VENDOR_RETURN || type === DCType.RETURN) prefix = 'RDC';
-      else if (type === DCType.TRANSFER) prefix = 'TPC';
-      return `${prefix}-2026-${Math.floor(10000 + Math.random() * 90000)}`;
     }
   }
 };

@@ -1,57 +1,520 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    
+
     function isAuthenticated() {
       return request.auth != null;
     }
-    
-    function getUserData() {
-      return exists(/databases/$(database)/documents/users/$(request.auth.uid)) ? 
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data : 
-        { 'shopId': '', 'role': '' };
-    }
-    
-    function belongsToShop(shopId) {
-      return isAuthenticated() && (getUserData().shopId == shopId || isPlatformAdmin());
+
+    function incoming() {
+      return request.resource.data;
     }
 
-    function isShopOwner(shopId) {
-      return isAuthenticated() && (getUserData().shopId == shopId && getUserData().role == 'OWNER' || isPlatformAdmin());
+    function existing() {
+      return resource.data;
+    }
+
+    function userExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getUserData() {
+      return userExists()
+        ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data
+        : {};
+    }
+
+    function getUserRole() {
+      return getUserData().get('role', '');
+    }
+
+    function getUserShopId() {
+      return getUserData().get('shopId', '');
+    }
+
+    function isActiveUser() {
+      return getUserData().get('status', 'ACTIVE') in ['ACTIVE', 'active'];
+    }
+
+    function hasNonEmptyShopId(shopId) {
+      return shopId is string && shopId.size() > 0 && shopId.size() <= 128;
     }
 
     function isPlatformAdmin() {
-      return isAuthenticated() && getUserData().get('role', '') == 'ADMIN';
+      return isAuthenticated() && isActiveUser() && getUserRole() == 'ADMIN';
     }
 
+    function belongsToShop(shopId) {
+      return isAuthenticated()
+        && isActiveUser()
+        && hasNonEmptyShopId(shopId)
+        && (getUserShopId() == shopId || isPlatformAdmin());
+    }
+
+    function isShopOwner(shopId) {
+      return isAuthenticated()
+        && isActiveUser()
+        && hasNonEmptyShopId(shopId)
+        && ((getUserShopId() == shopId && getUserRole() == 'OWNER') || isPlatformAdmin());
+    }
+
+    function isShopManagerOrOwner(shopId) {
+      return isAuthenticated()
+        && isActiveUser()
+        && hasNonEmptyShopId(shopId)
+        && (
+          (getUserShopId() == shopId && getUserRole() in ['OWNER', 'MANAGER', 'PROJECT_MANAGER', 'STORE_KEEPER', 'ACCOUNTANT'])
+          || isPlatformAdmin()
+        );
+    }
+
+    function isAnyShopOperator() {
+      return isAuthenticated()
+        && isActiveUser()
+        && hasNonEmptyShopId(getUserShopId())
+        && getUserRole() in ['OWNER', 'MANAGER', 'PROJECT_MANAGER', 'STORE_KEEPER', 'ACCOUNTANT'];
+    }
+
+    function validShopDocCreate() {
+      return hasNonEmptyShopId(incoming().get('shopId', ''))
+        && belongsToShop(incoming().shopId);
+    }
+
+    function validShopDocUpdate() {
+      return hasNonEmptyShopId(existing().get('shopId', ''))
+        && belongsToShop(existing().shopId)
+        && incoming().get('shopId', '') == existing().shopId;
+    }
+
+    function validShopManagerCreate() {
+      return hasNonEmptyShopId(incoming().get('shopId', ''))
+        && isShopManagerOrOwner(incoming().shopId);
+    }
+
+    function validShopManagerUpdate() {
+      return hasNonEmptyShopId(existing().get('shopId', ''))
+        && isShopManagerOrOwner(existing().shopId)
+        && incoming().get('shopId', '') == existing().shopId;
+    }
+
+    // -------------------------------------------------------------------------
+    // Tenant Roots: Shops, Users, Shop Memberships
+    // -------------------------------------------------------------------------
+
     match /shops/{shopId} {
-      allow read: if isAuthenticated() && (resource.data.ownerUid == request.auth.uid || belongsToShop(shopId) || isPlatformAdmin());
-      allow create: if isAuthenticated() && request.resource.data.ownerUid == request.auth.uid;
-      allow update: if isAuthenticated() && (isShopOwner(shopId) || isPlatformAdmin());
+      allow read: if isPlatformAdmin()
+        || (isAuthenticated() && (existing().get('ownerUid', '') == request.auth.uid || belongsToShop(shopId)));
+
+      allow create: if isAuthenticated()
+        && hasNonEmptyShopId(shopId)
+        && incoming().keys().hasAll(['shopId', 'shopName', 'ownerUid', 'status'])
+        && incoming().shopId == shopId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().status == 'ACTIVE'
+        && incoming().shopName is string
+        && incoming().shopName.size() > 0
+        && incoming().shopName.size() <= 200
+        && !hasNonEmptyShopId(getUserShopId());
+
+      allow update: if isPlatformAdmin() || (
+        isShopOwner(shopId)
+        && incoming().shopId == existing().shopId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().get('status', 'ACTIVE') in ['ACTIVE', 'INACTIVE']
+      );
+
       allow delete: if false;
     }
 
     match /users/{userId} {
-      allow read: if isAuthenticated();
-      allow create: if isAuthenticated() && request.auth.uid == userId;
-      allow update: if isAuthenticated() && (request.auth.uid == userId || isPlatformAdmin());
+      allow get: if isPlatformAdmin()
+        || (isAuthenticated() && request.auth.uid == userId)
+        || belongsToShop(existing().get('shopId', ''));
+
+      allow list: if isPlatformAdmin()
+        || (isAuthenticated() && isActiveUser() && (
+          request.auth.uid == userId
+          || (hasNonEmptyShopId(getUserShopId()) && existing().get('shopId', '') == getUserShopId())
+        ));
+
+      allow create: if isPlatformAdmin() || (
+        isAuthenticated()
+        && request.auth.uid == userId
+        && !userExists()
+        && incoming().keys().hasAll(['uid', 'shopId', 'role', 'status'])
+        && incoming().uid == request.auth.uid
+        && incoming().role == 'OWNER'
+        && incoming().status == 'ACTIVE'
+        && hasNonEmptyShopId(incoming().shopId)
+        && getAfter(/databases/$(database)/documents/shops/$(incoming().shopId)).data.ownerUid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/shops/$(incoming().shopId)).data.shopId == incoming().shopId
+      );
+
+      allow update: if isPlatformAdmin()
+        || (
+          isAuthenticated()
+          && isActiveUser()
+          && request.auth.uid == userId
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])
+          && (!('name' in incoming()) || (incoming().name is string && incoming().name.size() > 0 && incoming().name.size() <= 120))
+        )
+        || (
+          isShopOwner(existing().get('shopId', ''))
+          && existing().get('role', '') != 'ADMIN'
+          && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'updatedAt'])
+          && incoming().get('uid', '') == existing().get('uid', '')
+          && incoming().get('shopId', '') == existing().get('shopId', '')
+          && incoming().get('role', '') in ['OWNER', 'MANAGER', 'STAFF']
+          && incoming().get('status', 'ACTIVE') in ['ACTIVE', 'INACTIVE', 'active', 'inactive']
+        );
+
+      allow delete: if false;
     }
 
     match /shopMemberships/{membershipId} {
-      allow read: if isAuthenticated();
-      allow create: if isAuthenticated() && request.resource.data.uid == request.auth.uid;
-      allow update: if isAuthenticated() && (request.resource.data.uid == request.auth.uid || isPlatformAdmin());
+      allow read: if isPlatformAdmin()
+        || (isAuthenticated() && isActiveUser() && (
+          existing().get('uid', '') == request.auth.uid
+          || isShopManagerOrOwner(existing().get('shopId', ''))
+        ));
+
+      allow create: if isPlatformAdmin()
+        || (
+          isAuthenticated()
+          && incoming().keys().hasAll(['shopId', 'uid', 'role', 'status'])
+          && incoming().uid == request.auth.uid
+          && incoming().role == 'OWNER'
+          && incoming().status == 'ACTIVE'
+          && hasNonEmptyShopId(incoming().shopId)
+          && membershipId == incoming().shopId + '_' + request.auth.uid
+          && getAfter(/databases/$(database)/documents/shops/$(incoming().shopId)).data.ownerUid == request.auth.uid
+        )
+        || (
+          isShopOwner(incoming().get('shopId', ''))
+          && incoming().keys().hasAll(['shopId', 'uid', 'role', 'status'])
+          && hasNonEmptyShopId(incoming().uid)
+          && incoming().role in ['OWNER', 'MANAGER', 'STAFF']
+          && incoming().status in ['ACTIVE', 'INACTIVE', 'active', 'inactive']
+          && membershipId == incoming().shopId + '_' + incoming().uid
+        );
+
+      allow update: if isPlatformAdmin() || (
+        isShopOwner(existing().get('shopId', ''))
+        && incoming().get('shopId', '') == existing().get('shopId', '')
+        && incoming().get('uid', '') == existing().get('uid', '')
+        && incoming().get('role', '') in ['OWNER', 'MANAGER', 'STAFF']
+        && incoming().get('status', 'ACTIVE') in ['ACTIVE', 'INACTIVE', 'active', 'inactive']
+      );
+
+      allow delete: if false;
     }
 
-    // Shop-scoped retail collections with strict tenant isolation
-    match /{collection}/{documentId} {
-      allow read, write: if isAuthenticated() && (
-        isPlatformAdmin() ||
-        (
-          (resource == null || !resource.data.keys().hasAll(['shopId']) || resource.data.shopId == '' || resource.data.shopId == getUserData().shopId) &&
-          (request.resource == null || !request.resource.data.keys().hasAll(['shopId']) || request.resource.data.shopId == '' || request.resource.data.shopId == getUserData().shopId)
-        )
+    // -------------------------------------------------------------------------
+    // Kirana Master, Procurement & Management Collections (Owner/Manager Write)
+    // -------------------------------------------------------------------------
+
+    match /products/{docId} {
+      allow read: if belongsToShop(existing().get('shopId', ''));
+      allow create: if validShopManagerCreate();
+      allow update: if validShopManagerUpdate();
+      allow delete: if false;
+    }
+
+    match /suppliers/{docId} {
+      allow read: if belongsToShop(existing().get('shopId', ''));
+      allow create: if validShopManagerCreate();
+      allow update: if validShopManagerUpdate();
+      allow delete: if false;
+    }
+
+    match /supplierProductMappings/{docId} {
+      allow read: if belongsToShop(existing().get('shopId', ''));
+      allow create: if validShopManagerCreate();
+      allow update: if validShopManagerUpdate();
+      allow delete: if false;
+    }
+
+    match /reorderApprovals/{docId} {
+      allow read: if belongsToShop(existing().get('shopId', ''));
+      allow create: if validShopManagerCreate();
+      allow update: if validShopManagerUpdate();
+      allow delete: if false;
+    }
+
+    match /purchaseOrders/{docId} {
+      allow read: if belongsToShop(existing().get('shopId', ''));
+      allow create: if validShopManagerCreate();
+      allow update: if validShopManagerUpdate();
+      allow delete: if false;
+    }
+
+    match /grns/{docId} {
+      allow read: if belongsToShop(existing().get('shopId', ''));
+      allow create: if validShopManagerCreate();
+      allow update: if validShopManagerUpdate();
+      allow delete: if false;
+    }
+
+    match /goodsReceipts/{docId} {
+      allow read: if belongsToShop(existing().get('shopId', ''));
+      allow create: if validShopManagerCreate();
+      allow update: if validShopManagerUpdate();
+      allow delete: if false;
+    }
+
+    match /salesImports/{docId} {
+      allow read: if belongsToShop(existing().get('shopId', ''));
+      allow create: if validShopManagerCreate();
+      allow update: if validShopManagerUpdate();
+      allow delete: if false;
+    }
+
+    match /salesRecords/{docId} {
+      allow read: if belongsToShop(existing().get('shopId', ''));
+      allow create: if validShopManagerCreate();
+      allow update: if validShopManagerUpdate();
+      allow delete: if false;
+    }
+
+    match /catalogImports/{docId} {
+      allow read: if belongsToShop(existing().get('shopId', ''));
+      allow create: if validShopManagerCreate();
+      allow update: if validShopManagerUpdate();
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Kirana POS, Stock, Returns & Sequence Collections (Staff/Manager/Owner)
+    // -------------------------------------------------------------------------
+
+    match /stocks/{docId} {
+      allow read: if belongsToShop(existing().get('shopId', ''));
+      allow create: if validShopDocCreate();
+      allow update: if validShopDocUpdate();
+      allow delete: if false;
+    }
+
+    match /stockMovements/{docId} {
+      allow read: if belongsToShop(existing().get('shopId', ''));
+      allow create: if validShopDocCreate();
+      allow update: if validShopDocUpdate();
+      allow delete: if false;
+    }
+
+    match /shopCounters/{docId} {
+      allow read: if belongsToShop(existing().get('shopId', ''));
+      allow create: if validShopDocCreate();
+      allow update: if validShopDocUpdate();
+      allow delete: if false;
+    }
+
+    match /salesInvoices/{docId} {
+      allow read: if belongsToShop(existing().get('shopId', ''));
+      allow create: if validShopDocCreate();
+      allow update: if validShopDocUpdate();
+      allow delete: if false;
+    }
+
+    match /salesReturns/{docId} {
+      allow read: if belongsToShop(existing().get('shopId', ''));
+      allow create: if validShopDocCreate();
+      allow update: if validShopDocUpdate();
+      allow delete: if false;
+    }
+
+    match /returnsToVendor/{docId} {
+      allow read: if belongsToShop(existing().get('shopId', ''));
+      allow create: if validShopDocCreate();
+      allow update: if validShopDocUpdate();
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Notifications & Immutable Audit Trails
+    // -------------------------------------------------------------------------
+
+    match /notifications/{notificationId} {
+      allow read: if isPlatformAdmin() || (
+        isAuthenticated()
+        && isActiveUser()
+        && existing().get('userId', '') == request.auth.uid
+        && (!hasNonEmptyShopId(existing().get('shopId', '')) || belongsToShop(existing().shopId))
       );
+
+      allow create: if isPlatformAdmin() || (
+        validShopDocCreate()
+        && incoming().get('userId', '') is string
+        && incoming().userId.size() > 0
+      );
+
+      allow update: if isPlatformAdmin() || (
+        isAuthenticated()
+        && isActiveUser()
+        && existing().get('userId', '') == request.auth.uid
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read'])
+        && incoming().read is bool
+      );
+
+      allow delete: if false;
+    }
+
+    match /auditLogEvents/{eventId} {
+      allow read: if belongsToShop(existing().get('shopId', ''));
+      allow create: if validShopDocCreate();
+      allow update, delete: if false;
+    }
+
+    match /auditLogs/{logId} {
+      allow read: if isPlatformAdmin() || belongsToShop(existing().get('shopId', ''));
+      allow create: if isPlatformAdmin() || validShopDocCreate();
+      allow update, delete: if false;
+    }
+
+    match /audit_logs/{logId} {
+      allow read: if isPlatformAdmin() || belongsToShop(existing().get('shopId', ''));
+      allow create: if isPlatformAdmin() || validShopDocCreate();
+      allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared Reference Master Data (MDM)
+    // -------------------------------------------------------------------------
+
+    match /material_categories/{docId} {
+      allow read: if isAuthenticated() && isActiveUser();
+      allow create: if isPlatformAdmin() || (isAnyShopOperator() && incoming().get('name', '') is string && incoming().name.size() > 0);
+      allow update, delete: if isPlatformAdmin();
+    }
+
+    match /material_subcategories/{docId} {
+      allow read: if isAuthenticated() && isActiveUser();
+      allow create: if isPlatformAdmin() || (isAnyShopOperator() && incoming().get('name', '') is string && incoming().name.size() > 0);
+      allow update, delete: if isPlatformAdmin();
+    }
+
+    match /material_types/{docId} {
+      allow read: if isAuthenticated() && isActiveUser();
+      allow create: if isPlatformAdmin() || (isAnyShopOperator() && incoming().get('name', '') is string && incoming().name.size() > 0);
+      allow update, delete: if isPlatformAdmin();
+    }
+
+    match /uoms/{docId} {
+      allow read: if isAuthenticated() && isActiveUser();
+      allow create: if isPlatformAdmin() || (isAnyShopOperator() && incoming().get('name', '') is string && incoming().name.size() > 0);
+      allow update, delete: if isPlatformAdmin();
+    }
+
+    match /material_sizes/{docId} {
+      allow read: if isAuthenticated() && isActiveUser();
+      allow create: if isPlatformAdmin() || (isAnyShopOperator() && incoming().get('name', '') is string && incoming().name.size() > 0);
+      allow update, delete: if isPlatformAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Platform Administration & Legacy Collections (Admin-Only)
+    // -------------------------------------------------------------------------
+
+    match /systemBackups/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /demoRequests/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /rolePermissions/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /userPermissions/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /permissionAuditLogs/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /poDeletionAudit/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /dcAuditLogs/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /reservation_audit/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /organizations/{orgId}/{document=**} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /projects/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /vendors/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /dailyReports/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /siteTasks/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /projectIssues/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /projectReturns/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /returnsToStore/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /reservations/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /deliveryChallans/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /vendorDeliveryDocuments/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /virtualWarehouseReceipts/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /materialPriceHistory/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /damaged_inventory/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /purchaseRequisitions/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /payments/{docId} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Explicit Default-Deny Catch-All
+    // -------------------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }
