@@ -279,6 +279,10 @@ export const ProductService = {
       };
     }
 
+    if (products.length > 1000) {
+      throw new Error('Bulk product import exceeds maximum batch limit of 1,000 products per upload.');
+    }
+
     const cleanShopId = String(options?.shopId || products[0]?.shopId || '').trim();
     if (!cleanShopId) {
       throw new Error('Shop ID is required for bulk product import.');
@@ -4511,8 +4515,19 @@ export const SalesImportService = {
     const hashArray = Array.from(new Uint8Array(hashBuffer));
     return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
   },
+  calculateBufferHash: async (buffer: ArrayBuffer): Promise<string> => {
+    const hashBuffer = await crypto.subtle.digest('SHA-256', buffer);
+    const hashArray = Array.from(new Uint8Array(hashBuffer));
+    return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+  },
   applyImport: async (shopId: string, importPayload: SalesImport, validRecords: SalesRecord[], user?: any) => {
     if (!shopId) throw new Error("Shop ID is required.");
+    if (!Array.isArray(validRecords) || validRecords.length === 0) {
+      throw new Error("No valid sales records to import.");
+    }
+    if (validRecords.length > 1000) {
+      throw new Error("Sales import exceeds maximum batch limit of 1,000 records per upload.");
+    }
     
     const existingQ = query(
       collection(db, 'salesImports'),

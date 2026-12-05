@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { 
   Dialog, 
   DialogContent, 
@@ -26,6 +26,12 @@ import {
 import { POInvoiceAttachment, PurchaseOrder, Product, Vendor, Project } from '@/types';
 import { cn } from '@/lib/utils';
 import { formatDateIndian } from '@/utils/dateFormatter';
+import { toast } from 'sonner';
+import {
+  createBlobFromValidatedDataUrl,
+  sanitizeAttachmentFileName,
+  validateInvoiceAttachmentUrl
+} from '@/utils/safeInvoiceUrl';
 
 interface POInvoiceVerificationModalProps {
   isOpen: boolean;
@@ -64,11 +70,41 @@ export function POInvoiceVerificationModal({
   temporaryPoData
 }: POInvoiceVerificationModalProps) {
   const [zoomLevel, setZoomLevel] = useState(1);
+  const [blobPreviewUrl, setBlobPreviewUrl] = useState<string | null>(null);
+
+  const urlValidation = useMemo(
+    () =>
+      invoice
+        ? validateInvoiceAttachmentUrl(invoice.fileData, invoice.fileType, invoice.fileName)
+        : ({ ok: false, reason: 'No attachment provided.' } as const),
+    [invoice]
+  );
+
+  useEffect(() => {
+    if (!isOpen || !urlValidation.ok || urlValidation.kind !== 'data') {
+      setBlobPreviewUrl(null);
+      return;
+    }
+    try {
+      const blob = createBlobFromValidatedDataUrl(urlValidation);
+      const objectUrl = URL.createObjectURL(blob);
+      setBlobPreviewUrl(objectUrl);
+      return () => {
+        URL.revokeObjectURL(objectUrl);
+      };
+    } catch {
+      setBlobPreviewUrl(null);
+    }
+  }, [isOpen, urlValidation]);
 
   if (!isOpen || !invoice) return null;
 
-  const isPdf = invoice.fileType.includes('pdf') || invoice.fileName.toLowerCase().endsWith('.pdf');
-  
+  const safeFileName = sanitizeAttachmentFileName(invoice.fileName, 'vendor-invoice');
+  const safeUrl = urlValidation.ok
+    ? (urlValidation.kind === 'data' ? blobPreviewUrl : urlValidation.normalizedUrl)
+    : null;
+  const isPdf = urlValidation.ok ? urlValidation.isPdf : (invoice.fileType.includes('pdf') || safeFileName.toLowerCase().endsWith('.pdf'));
+
   // Aggregate PO Details either from saved PO or temporary form preview
   const poNumber = po?.poNumber || temporaryPoData?.poNumber || 'New PO (Unsaved)';
   const grandTotal = po ? (po.grandTotal ?? po.totalAmount) : (temporaryPoData?.totalAmount || 0);
@@ -89,31 +125,29 @@ export function POInvoiceVerificationModal({
   const isExactMatch = hasInvoiceAmount && Math.abs(difference) < 0.01;
 
   const handleDownload = () => {
+    if (!urlValidation.ok || !safeUrl) {
+      toast.error(!urlValidation.ok ? urlValidation.reason : 'Attachment preview is not ready.');
+      return;
+    }
     const link = document.createElement('a');
-    link.href = invoice.fileData;
-    link.download = invoice.fileName || 'vendor-invoice';
+    link.href = safeUrl;
+    link.download = safeFileName;
+    link.rel = 'noopener noreferrer';
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
   };
 
   const handleOpenNewTab = () => {
-    // If it's a base64 string, open via blob or direct data URL window
-    if (invoice.fileData.startsWith('data:')) {
-      const win = window.open();
-      if (win) {
-        if (isPdf) {
-          win.document.write(
-            `<title>${invoice.fileName}</title><iframe src="${invoice.fileData}" frameborder="0" style="border:0; top:0px; left:0px; bottom:0px; right:0px; width:100%; height:100%;" allowfullscreen></iframe>`
-          );
-        } else {
-          win.document.write(
-            `<title>${invoice.fileName}</title><body style="margin:0;background:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;"><img src="${invoice.fileData}" style="max-width:100%;max-height:100vh;object-fit:contain;" /></body>`
-          );
-        }
-      }
+    if (!urlValidation.ok || !safeUrl) {
+      toast.error(!urlValidation.ok ? urlValidation.reason : 'Cannot open an invalid or unsafe invoice attachment.');
+      return;
+    }
+    const win = window.open(safeUrl, '_blank', 'noopener,noreferrer');
+    if (win) {
+      win.opener = null;
     } else {
-      window.open(invoice.fileData, '_blank');
+      toast.error('Pop-up blocked by browser. Use Save File or preview inline.');
     }
   };
 
@@ -188,7 +222,7 @@ export function POInvoiceVerificationModal({
                 ) : (
                   <ImageIcon className="w-4 h-4 text-blue-400 shrink-0" />
                 )}
-                <span className="font-semibold truncate">{invoice.fileName}</span>
+                <span className="font-semibold truncate">{safeFileName}</span>
                 {invoice.fileSize && (
                   <span className="text-[10px] text-slate-500 shrink-0 font-mono">
                     ({(invoice.fileSize / 1024).toFixed(0)} KB)
@@ -197,7 +231,7 @@ export function POInvoiceVerificationModal({
               </div>
 
               <div className="flex items-center gap-1.5">
-                {!isPdf && (
+                {!isPdf && urlValidation.ok && (
                   <div className="flex items-center gap-1 bg-slate-800/60 rounded-lg p-0.5 border border-slate-700/60 mr-2">
                     <Button 
                       variant="ghost" 
@@ -235,7 +269,8 @@ export function POInvoiceVerificationModal({
                 <Button 
                   variant="outline" 
                   size="sm" 
-                  onClick={handleOpenNewTab} 
+                  onClick={handleOpenNewTab}
+                  disabled={!safeUrl}
                   className="h-7 text-xs border-slate-700 bg-slate-800/80 hover:bg-slate-700 text-slate-200 gap-1.5"
                 >
                   <ExternalLink className="w-3.5 h-3.5" /> Pop Out
@@ -244,7 +279,8 @@ export function POInvoiceVerificationModal({
                 <Button 
                   variant="outline" 
                   size="sm" 
-                  onClick={handleDownload} 
+                  onClick={handleDownload}
+                  disabled={!safeUrl}
                   className="h-7 text-xs border-slate-700 bg-slate-800/80 hover:bg-slate-700 text-slate-200 gap-1.5"
                 >
                   <Download className="w-3.5 h-3.5" /> Save File
@@ -254,10 +290,19 @@ export function POInvoiceVerificationModal({
 
             {/* Viewer Stage Area */}
             <div className="flex-1 overflow-auto p-4 flex items-center justify-center bg-slate-950/40">
-              {isPdf ? (
+              {!urlValidation.ok || !safeUrl ? (
+                <div className="max-w-md p-6 rounded-xl border border-rose-500/30 bg-rose-950/20 text-center space-y-2">
+                  <AlertTriangle className="w-8 h-8 text-rose-400 mx-auto" />
+                  <h3 className="text-sm font-bold text-rose-300">Unsafe or Invalid Attachment Blocked</h3>
+                  <p className="text-xs text-slate-400">
+                    {!urlValidation.ok ? urlValidation.reason : 'Preparing attachment preview...'}
+                  </p>
+                </div>
+              ) : isPdf ? (
                 <div className="w-full h-full flex flex-col rounded-xl overflow-hidden border border-slate-800 bg-slate-900 shadow-2xl">
                   <iframe 
-                    src={invoice.fileData} 
+                    src={safeUrl}
+                    sandbox="allow-same-origin"
                     className="w-full flex-1 border-0 bg-white"
                     title="Invoice PDF Preview"
                   />
@@ -278,7 +323,7 @@ export function POInvoiceVerificationModal({
                     className="transition-transform duration-200"
                   >
                     <img 
-                      src={invoice.fileData} 
+                      src={safeUrl}
                       alt="Vendor Invoice" 
                       className="max-w-full max-h-[72vh] object-contain rounded-xl shadow-2xl border border-slate-700/60 bg-white/5"
                     />

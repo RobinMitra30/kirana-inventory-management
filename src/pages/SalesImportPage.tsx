@@ -28,7 +28,13 @@ import {
   Check
 } from 'lucide-react';
 import { toast } from 'sonner';
-import * as XLSX from 'xlsx';
+import {
+  MAX_SPREADSHEET_COLS,
+  MAX_SPREADSHEET_ROWS,
+  MAX_SPREADSHEET_SHEETS,
+  parseSpreadsheetWithWorkerTimeout,
+  validateSpreadsheetFile
+} from '@/utils/spreadsheetSafety';
 
 export default function SalesImportPage() {
   const { profile } = useAuth();
@@ -44,7 +50,7 @@ export default function SalesImportPage() {
   // File parsing states
   const [fileName, setFileName] = useState('');
   const [fileType, setFileType] = useState('');
-  const [fileRawText, setFileRawText] = useState('');
+  const [computedFileHash, setComputedFileHash] = useState('');
   const [workbookData, setWorkbookData] = useState<Record<string, any[]>>({});
   const [sheetNames, setSheetNames] = useState<string[]>([]);
   const [selectedSheet, setSelectedSheet] = useState('');
@@ -100,6 +106,13 @@ export default function SalesImportPage() {
     const file = e.target.files?.[0];
     if (!file) return;
 
+    const fileCheck = validateSpreadsheetFile(file);
+    if ('error' in fileCheck) {
+      toast.error(fileCheck.error);
+      e.target.value = '';
+      return;
+    }
+
     setFileName(file.name);
     setFileType(file.type || file.name.split('.').pop() || 'excel');
 
@@ -107,62 +120,76 @@ export default function SalesImportPage() {
     reader.onload = async (evt) => {
       try {
         const buffer = evt.target?.result;
-        if (!buffer) return;
+        if (!(buffer instanceof ArrayBuffer)) {
+          throw new Error('Could not read uploaded file bytes.');
+        }
 
-        const textContent = typeof buffer === 'string' ? buffer : new TextDecoder().decode(buffer as ArrayBuffer);
-        setFileRawText(textContent);
-
-        const workbook = XLSX.read(buffer, { type: 'binary' });
-        const sheets: Record<string, any[]> = {};
-        workbook.SheetNames.forEach(name => {
-          const ws = workbook.Sheets[name];
-          const json = XLSX.utils.sheet_to_json(ws, { defval: '' });
-          sheets[name] = json;
+        const hash = await SalesImportService.calculateBufferHash(buffer);
+        const safeParsed = await parseSpreadsheetWithWorkerTimeout(buffer, fileCheck.extension, {
+          maxSheets: MAX_SPREADSHEET_SHEETS,
+          maxRows: MAX_SPREADSHEET_ROWS,
+          maxCols: MAX_SPREADSHEET_COLS
         });
 
-        setWorkbookData(sheets);
-        setSheetNames(workbook.SheetNames);
-        const firstSheet = workbook.SheetNames[0];
-        setSelectedSheet(firstSheet);
-
+        const sheets = safeParsed.sheetsObjects;
+        const firstSheet = safeParsed.sheetNames[0];
         const rows = sheets[firstSheet] || [];
-        setRawRows(rows);
 
-        if (rows.length > 0) {
-          const cols = Object.keys(rows[0]);
-          setColumns(cols);
-
-          // Auto-detect columns
-          const detect = (keywords: string[]) => {
-            return cols.find(c => keywords.some(k => c.toLowerCase().includes(k))) || '';
-          };
-
-          setMapping({
-            productCol: detect(['name', 'product', 'item', 'desc', 'sku', 'barcode']),
-            qtyCol: detect(['qty', 'quantity', 'sold', 'volume']),
-            dateCol: detect(['date', 'time', 'day', 'timestamp']),
-            priceCol: detect(['price', 'rate', 'unitprice', 'selling']),
-            amountCol: detect(['amount', 'total', 'revenue', 'value'])
-          });
+        if (rows.length === 0) {
+          throw new Error(`No data rows found in worksheet "${firstSheet}".`);
         }
+        if (rows.length > MAX_SPREADSHEET_ROWS) {
+          throw new Error(`Worksheet "${firstSheet}" has ${rows.length} rows, exceeding the maximum limit of ${MAX_SPREADSHEET_ROWS} rows.`);
+        }
+
+        const cols = Object.keys(rows[0]);
+        if (cols.length > MAX_SPREADSHEET_COLS) {
+          throw new Error(`Worksheet "${firstSheet}" has ${cols.length} columns, exceeding the maximum limit of ${MAX_SPREADSHEET_COLS} columns.`);
+        }
+
+        setComputedFileHash(hash);
+        setWorkbookData(sheets);
+        setSheetNames(safeParsed.sheetNames);
+        setSelectedSheet(firstSheet);
+        setRawRows(rows);
+        setColumns(cols);
+
+        // Auto-detect columns
+        const detect = (keywords: string[]) => {
+          return cols.find(c => keywords.some(k => c.toLowerCase().includes(k))) || '';
+        };
+
+        setMapping({
+          productCol: detect(['name', 'product', 'item', 'desc', 'sku', 'barcode']),
+          qtyCol: detect(['qty', 'quantity', 'sold', 'volume']),
+          dateCol: detect(['date', 'time', 'day', 'timestamp']),
+          priceCol: detect(['price', 'rate', 'unitprice', 'selling']),
+          amountCol: detect(['amount', 'total', 'revenue', 'value'])
+        });
 
         setStep('mapping');
         toast.success(`File parsed successfully. Found ${rows.length} rows.`);
       } catch (err: any) {
-        toast.error('Failed to parse file: ' + err.message);
+        toast.error(err?.message || 'Failed to parse spreadsheet file.');
+      } finally {
+        e.target.value = '';
       }
     };
+    reader.onerror = () => {
+      toast.error('Could not read the selected file.');
+      e.target.value = '';
+    };
 
-    if (file.name.endsWith('.csv') || file.name.endsWith('.txt')) {
-      reader.readAsText(file);
-    } else {
-      reader.readAsBinaryString(file);
-    }
+    reader.readAsArrayBuffer(file);
   };
 
   const handleSheetChange = (sheetName: string) => {
-    setSelectedSheet(sheetName);
     const rows = workbookData[sheetName] || [];
+    if (rows.length > MAX_SPREADSHEET_ROWS) {
+      toast.error(`Worksheet "${sheetName}" exceeds the maximum limit of ${MAX_SPREADSHEET_ROWS} rows.`);
+      return;
+    }
+    setSelectedSheet(sheetName);
     setRawRows(rows);
     if (rows.length > 0) {
       setColumns(Object.keys(rows[0]));
@@ -270,7 +297,7 @@ export default function SalesImportPage() {
 
     setIsApplying(true);
     try {
-      const fileHash = await SalesImportService.calculateFileHash(fileRawText || fileName + Date.now());
+      const fileHash = computedFileHash || (await SalesImportService.calculateFileHash(fileName + Date.now()));
 
       // Date range calculation
       const dates = parsedRows.map(r => r.saleDate).filter(Boolean).sort();
@@ -375,7 +402,7 @@ export default function SalesImportPage() {
           <div className="space-y-2">
             <h2 className="text-xl font-extrabold text-slate-900">Upload POS / Sales Report</h2>
             <p className="text-xs text-slate-500 font-semibold max-w-md mx-auto">
-              Supported formats: Excel (.xlsx, .xls) or CSV. Ensure your file contains product names/SKUs, quantities sold, and sale dates.
+              Supported formats: Excel (.xlsx, .xls) or CSV (.csv) up to 5MB and 1,000 rows. Ensure your file contains product names/SKUs, quantities sold, and sale dates.
             </p>
           </div>
 
@@ -385,7 +412,7 @@ export default function SalesImportPage() {
               Browse Sales File
               <input 
                 type="file" 
-                accept=".xlsx, .xls, .csv, .txt" 
+                accept=".xlsx,.xls,.csv" 
                 onChange={handleFileUpload} 
                 className="hidden" 
               />

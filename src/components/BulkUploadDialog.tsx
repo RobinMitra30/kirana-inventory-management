@@ -41,6 +41,14 @@ import {
   parseAndValidateProductWorkbook,
   planProductImportBatches
 } from '@/utils/bulkProductImport';
+import {
+  MAX_SPREADSHEET_COLS,
+  MAX_SPREADSHEET_ROWS,
+  MAX_SPREADSHEET_SHEETS,
+  parseSpreadsheetWithWorkerTimeout,
+  rebuildSanitizedWorkbook,
+  validateSpreadsheetFile
+} from '@/utils/spreadsheetSafety';
 
 interface BulkUploadDialogProps {
   open: boolean;
@@ -86,7 +94,7 @@ export function BulkUploadDialog({
   const [failedRows, setFailedRows] = useState<FailedExportRow[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const MAX_ROWS = 1000;
+  const MAX_ROWS = MAX_SPREADSHEET_ROWS;
 
   useEffect(() => {
     if (!open || !activeShopId) {
@@ -115,15 +123,32 @@ export function BulkUploadDialog({
 
     if (!activeShopId) {
       toast.error('Active shop context is not ready yet. Please wait and try again.');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+
+    const fileCheck = validateSpreadsheetFile(file);
+    if ('error' in fileCheck) {
+      toast.error(fileCheck.error);
+      if (fileInputRef.current) fileInputRef.current.value = '';
       return;
     }
 
     setIsValidating(true);
     const reader = new FileReader();
-    reader.onload = (event) => {
+    reader.onload = async (event) => {
       try {
         const data = event.target?.result;
-        const wb = XLSX.read(data, { type: 'array' });
+        if (!(data instanceof ArrayBuffer)) {
+          throw new Error('Could not read spreadsheet bytes.');
+        }
+
+        const safeParsed = await parseSpreadsheetWithWorkerTimeout(data, fileCheck.extension, {
+          maxSheets: MAX_SPREADSHEET_SHEETS,
+          maxRows: MAX_ROWS,
+          maxCols: MAX_SPREADSHEET_COLS
+        });
+        const wb = rebuildSanitizedWorkbook(safeParsed);
 
         const result = parseAndValidateProductWorkbook(wb, {
           shopId: activeShopId,
@@ -149,15 +174,17 @@ export function BulkUploadDialog({
         setFileName(file.name);
         setValidationResult(result);
         setStep('preview');
-      } catch (err) {
+      } catch (err: any) {
         console.error('Excel/CSV parse error:', err);
-        toast.error('Failed to parse file. Please ensure it is a valid Excel (.xlsx) or CSV (.csv) file.');
+        toast.error(err?.message || 'Failed to parse file. Please ensure it is a valid Excel (.xlsx, .xls) or CSV (.csv) file.');
+        if (fileInputRef.current) fileInputRef.current.value = '';
       } finally {
         setIsValidating(false);
       }
     };
     reader.onerror = () => {
       setIsValidating(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
       toast.error('Could not read the selected file.');
     };
     reader.readAsArrayBuffer(file);
@@ -432,7 +459,7 @@ export function BulkUploadDialog({
               <p className="text-sm font-medium text-slate-700">
                 {isValidating ? 'Validating workbook...' : 'Click to upload or drag and drop'}
               </p>
-              <p className="text-xs text-slate-500 mt-1">Excel (.xlsx) or CSV (.csv) up to 10MB</p>
+              <p className="text-xs text-slate-500 mt-1">Excel (.xlsx, .xls) or CSV (.csv) up to 5MB (max 1,000 rows)</p>
               <input
                 type="file"
                 ref={fileInputRef}

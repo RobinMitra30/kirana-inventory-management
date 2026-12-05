@@ -28,6 +28,10 @@ import {
   resolveSafeBackupPath,
   validateManagedUserCreateRequest
 } from "./server/security/securityHelpers";
+import {
+  authorizeSupplierMappingApproval,
+  sanitizeSupplierApprovalError
+} from "./server/security/supplierApprovalAuth";
 
 // Load and validate configuration on startup (fail-fast)
 const config = loadConfig();
@@ -37,9 +41,6 @@ if (config.olostepApiKey) {
   olostepService.setApiKey(config.olostepApiKey);
 }
 
-// Secondary client SDK fallback for read/lookup helpers when Admin SDK credentials are absent
-import { initializeApp, getApps } from "firebase/app";
-import { getFirestore, doc, setDoc, getDocs, updateDoc, collection, query, where, addDoc } from "firebase/firestore";
 import fs from "fs";
 
 let firebaseConfig: any;
@@ -54,9 +55,6 @@ try {
   console.error("Failed to read or parse firebase config", error);
 }
 
-// Secondary app for Firestore client-mode fallback
-const adminApp = (firebaseConfig && !getApps().length) ? initializeApp(firebaseConfig) : (getApps().length ? getApps()[0] : null);
-const adminDb = (adminApp && firebaseConfig) ? getFirestore(adminApp, firebaseConfig.firestoreDatabaseId) : null;
 const BACKUPS_DIR = path.resolve(process.cwd(), "backups");
 
 process.on('unhandledRejection', (reason, promise) => {
@@ -116,8 +114,9 @@ async function startServer() {
     },
     credentials: true
   }));
-  app.use(express.json({ limit: "50mb" }));
-  app.use(express.urlencoded({ extended: true, limit: "50mb" }));
+  app.use("/api/admin/upload-backup", express.json({ limit: "25mb" }));
+  app.use(express.json({ limit: "1mb" }));
+  app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 
   const verifyPlatformAdmin = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
     const authHeader = req.headers.authorization;
@@ -889,7 +888,7 @@ ${JSON.stringify(shopContext, null, 2)}`;
         uid: verifiedUser.uid,
         email: verifiedUser.email,
         shopId,
-        role: userData.role || 'STAFF',
+        role: userData.role ? String(userData.role).toUpperCase() : '',
         name: userData.name || userData.username || verifiedUser.email || 'User'
       };
       return next();
@@ -962,69 +961,59 @@ ${JSON.stringify(shopContext, null, 2)}`;
     return res.status(200).json({ traces });
   });
 
-  app.post("/api/supplier-intelligence/approve-mapping", verifyShopUser, async (req, res) => {
+  app.post("/api/supplier-intelligence/approve-mapping", async (req, res) => {
     try {
-      const user = (req as any).user;
-      const payload = req.body;
+      const authz = await authorizeSupplierMappingApproval(req.headers.authorization, req.body, {
+        isAdminReady: initializeAdminSdk,
+        verifyIdToken: async (token: string) => {
+          const decoded = await admin.auth().verifyIdToken(token);
+          return { uid: decoded.uid, email: decoded.email };
+        },
+        getUserDoc: async (uid: string) => {
+          const dbRef = getConfiguredFirestore();
+          const docSnap = await dbRef.collection("users").doc(uid).get();
+          return docSnap.exists ? (docSnap.data() as Record<string, any>) : null;
+        },
+        getMembershipDoc: async (shopId: string, uid: string) => {
+          const dbRef = getConfiguredFirestore();
+          const memSnap = await dbRef.collection("shopMemberships").doc(`${shopId}_${uid}`).get();
+          return memSnap.exists ? (memSnap.data() as Record<string, any>) : null;
+        },
+      });
 
-      if (!payload || !payload.productId) {
+      if ('error' in authz) {
+        return res.status(authz.status).json({ error: authz.error });
+      }
+
+      const payload = req.body;
+      if (!payload || typeof payload !== "object" || !payload.productId || typeof payload.productId !== "string") {
         return res.status(400).json({ error: "Invalid approval payload. Product ID is required." });
       }
 
-      // Strict role check: Owner or Manager only
-      const role = String(user.role || '').toUpperCase();
-      if (role !== 'OWNER' && role !== 'MANAGER' && role !== 'ADMIN') {
-        return res.status(403).json({ error: "Forbidden: Only Shop Owners and Managers can approve supplier mappings." });
-      }
+      const actor = authz.actor;
+      payload.shopId = authz.targetShopId;
 
-      // Enforce tenant isolation
-      if (payload.shopId && payload.shopId !== user.shopId) {
-        return res.status(403).json({ error: `Cross-shop access denied: user belongs to shop ${user.shopId}` });
-      }
-      payload.shopId = user.shopId;
+      const dbRef = getConfiguredFirestore();
 
-      const useAdminFirestore = initializeAdminSdk();
-      const dbRef = useAdminFirestore
-        ? getAdminFirestore(admin.app(), firebaseConfig?.firestoreDatabaseId || "(default)")
-        : null;
-
-      // Deterministic DB services adapter
       const dbServices = {
         findSupplierByNameOrPhone: async (shopId: string, name: string, phone: string): Promise<Supplier | null> => {
-          if (dbRef) {
-            const nameSnap = await dbRef.collection('suppliers')
-              .where('shopId', '==', shopId)
-              .where('supplierName', '==', name.trim())
+          const cleanName = String(name || "").trim();
+          const cleanPhone = String(phone || "").trim();
+          if (cleanName) {
+            const nameSnap = await dbRef.collection("suppliers")
+              .where("shopId", "==", shopId)
+              .where("supplierName", "==", cleanName)
               .get();
             if (!nameSnap.empty) {
               const d = nameSnap.docs[0];
               return { supplierId: d.id, ...d.data() } as Supplier;
             }
-            const phoneSnap = await dbRef.collection('suppliers')
-              .where('shopId', '==', shopId)
-              .where('phone', '==', phone.trim())
+          }
+          if (cleanPhone) {
+            const phoneSnap = await dbRef.collection("suppliers")
+              .where("shopId", "==", shopId)
+              .where("phone", "==", cleanPhone)
               .get();
-            if (!phoneSnap.empty) {
-              const d = phoneSnap.docs[0];
-              return { supplierId: d.id, ...d.data() } as Supplier;
-            }
-          } else if (adminDb) {
-            const nameQ = query(
-              collection(adminDb, 'suppliers'),
-              where('shopId', '==', shopId),
-              where('supplierName', '==', name.trim())
-            );
-            const nameSnap = await getDocs(nameQ);
-            if (!nameSnap.empty) {
-              const d = nameSnap.docs[0];
-              return { supplierId: d.id, ...d.data() } as Supplier;
-            }
-            const phoneQ = query(
-              collection(adminDb, 'suppliers'),
-              where('shopId', '==', shopId),
-              where('phone', '==', phone.trim())
-            );
-            const phoneSnap = await getDocs(phoneQ);
             if (!phoneSnap.empty) {
               const d = phoneSnap.docs[0];
               return { supplierId: d.id, ...d.data() } as Supplier;
@@ -1033,154 +1022,86 @@ ${JSON.stringify(shopContext, null, 2)}`;
           return null;
         },
 
-        createSupplier: async (shopId: string, data: any, actor: any): Promise<string> => {
+        createSupplier: async (shopId: string, data: any, actorCtx: any): Promise<string> => {
           const now = new Date().toISOString();
-          if (dbRef) {
-            const docRef = dbRef.collection('suppliers').doc();
-            await docRef.set({
-              ...data,
-              supplierId: docRef.id,
-              shopId,
-              isActive: true,
-              createdAt: now,
-              updatedAt: now,
-              createdBy: actor.uid,
-              updatedBy: actor.uid
-            });
-            return docRef.id;
-          } else if (adminDb) {
-            const colRef = collection(adminDb, 'suppliers');
-            const newDoc = doc(colRef);
-            await setDoc(newDoc, {
-              ...data,
-              supplierId: newDoc.id,
-              shopId,
-              isActive: true,
-              createdAt: now,
-              updatedAt: now,
-              createdBy: actor.uid,
-              updatedBy: actor.uid
-            });
-            return newDoc.id;
-          }
-          return `mock_sup_${Date.now()}`;
+          const docRef = dbRef.collection("suppliers").doc();
+          await docRef.set({
+            ...data,
+            supplierId: docRef.id,
+            shopId,
+            isActive: true,
+            createdAt: now,
+            updatedAt: now,
+            createdBy: actorCtx.uid,
+            updatedBy: actorCtx.uid
+          });
+          return docRef.id;
         },
 
         findActiveMapping: async (shopId: string, supplierId: string, productId: string): Promise<SupplierProductMapping | null> => {
-          if (dbRef) {
-            const snap = await dbRef.collection('supplierProductMappings')
-              .where('shopId', '==', shopId)
-              .where('supplierId', '==', supplierId)
-              .where('productId', '==', productId)
-              .where('isActive', '==', true)
-              .get();
-            if (!snap.empty) {
-              const d = snap.docs[0];
-              return { mappingId: d.id, ...d.data() } as SupplierProductMapping;
-            }
-          } else if (adminDb) {
-            const q = query(
-              collection(adminDb, 'supplierProductMappings'),
-              where('shopId', '==', shopId),
-              where('supplierId', '==', supplierId),
-              where('productId', '==', productId),
-              where('isActive', '==', true)
-            );
-            const snap = await getDocs(q);
-            if (!snap.empty) {
-              const d = snap.docs[0];
-              return { mappingId: d.id, ...d.data() } as SupplierProductMapping;
-            }
+          const snap = await dbRef.collection("supplierProductMappings")
+            .where("shopId", "==", shopId)
+            .where("supplierId", "==", supplierId)
+            .where("productId", "==", productId)
+            .where("isActive", "==", true)
+            .get();
+          if (!snap.empty) {
+            const d = snap.docs[0];
+            return { mappingId: d.id, ...d.data() } as SupplierProductMapping;
           }
           return null;
         },
 
-        addMapping: async (shopId: string, data: any, actor: any): Promise<{ mappingId: string }> => {
+        addMapping: async (shopId: string, data: any, actorCtx: any): Promise<{ mappingId: string }> => {
           const now = new Date().toISOString();
           if (data.isPreferred) {
-            if (dbRef) {
-              const prefSnap = await dbRef.collection('supplierProductMappings')
-                .where('shopId', '==', shopId)
-                .where('productId', '==', data.productId)
-                .where('isPreferred', '==', true)
-                .get();
-              for (const d of prefSnap.docs) {
-                await d.ref.update({ isPreferred: false, updatedAt: now, updatedBy: actor.uid });
-              }
-            } else if (adminDb) {
-              const prefQ = query(
-                collection(adminDb, 'supplierProductMappings'),
-                where('shopId', '==', shopId),
-                where('productId', '==', data.productId),
-                where('isPreferred', '==', true)
-              );
-              const prefSnap = await getDocs(prefQ);
-              for (const d of prefSnap.docs) {
-                await updateDoc(d.ref, { isPreferred: false, updatedAt: now, updatedBy: actor.uid });
-              }
+            const prefSnap = await dbRef.collection("supplierProductMappings")
+              .where("shopId", "==", shopId)
+              .where("productId", "==", data.productId)
+              .where("isPreferred", "==", true)
+              .get();
+            for (const d of prefSnap.docs) {
+              await d.ref.update({ isPreferred: false, updatedAt: now, updatedBy: actorCtx.uid });
             }
           }
 
-          if (dbRef) {
-            const mapRef = dbRef.collection('supplierProductMappings').doc();
-            await mapRef.set({
-              ...data,
-              mappingId: mapRef.id,
-              shopId,
-              createdAt: now,
-              updatedAt: now,
-              createdBy: actor.uid,
-              createdByName: actor.name || actor.email || 'Manager/Owner',
-              updatedBy: actor.uid,
-              updatedByName: actor.name || actor.email || 'Manager/Owner'
-            });
-            return { mappingId: mapRef.id };
-          } else if (adminDb) {
-            const mapRef = doc(collection(adminDb, 'supplierProductMappings'));
-            await setDoc(mapRef, {
-              ...data,
-              mappingId: mapRef.id,
-              shopId,
-              createdAt: now,
-              updatedAt: now,
-              createdBy: actor.uid,
-              createdByName: actor.name || actor.email || 'Manager/Owner',
-              updatedBy: actor.uid,
-              updatedByName: actor.name || actor.email || 'Manager/Owner'
-            });
-            return { mappingId: mapRef.id };
-          }
-
-          return { mappingId: `map_${Date.now()}` };
+          const mapRef = dbRef.collection("supplierProductMappings").doc();
+          await mapRef.set({
+            ...data,
+            mappingId: mapRef.id,
+            shopId,
+            createdAt: now,
+            updatedAt: now,
+            createdBy: actorCtx.uid,
+            createdByName: actorCtx.name || actorCtx.email || "Manager/Owner",
+            updatedBy: actorCtx.uid,
+            updatedByName: actorCtx.name || actorCtx.email || "Manager/Owner"
+          });
+          return { mappingId: mapRef.id };
         },
 
-        logAudit: async (shopId: string, action: string, targetType: string, targetId: string, details: string, actor: any, metadata?: any): Promise<void> => {
-          const auditPayload = {
+        logAudit: async (shopId: string, action: string, targetType: string, targetId: string, details: string, actorCtx: any, metadata?: any): Promise<void> => {
+          await dbRef.collection("audit_logs").add({
             shopId,
             action,
             recordType: targetType,
             recordId: targetId,
             details,
-            userId: actor.uid,
-            userName: actor.name || actor.email || 'User',
-            userRole: actor.role || 'OWNER',
+            userId: actorCtx.uid,
+            userName: actorCtx.name || actorCtx.email || "User",
+            userRole: actorCtx.role,
             metadata: metadata || {},
             timestamp: new Date().toISOString()
-          };
-          if (dbRef) {
-            await dbRef.collection('audit_logs').add(auditPayload);
-          } else if (adminDb) {
-            await addDoc(collection(adminDb, 'audit_logs'), auditPayload);
-          }
+          });
         }
       };
 
-      const result = await olostepService.approveSupplierMapping(payload, user, dbServices);
+      const result = await olostepService.approveSupplierMapping(payload, actor, dbServices);
       return res.status(200).json(result);
     } catch (err: any) {
       console.error("Approve mapping error:", err);
-      const status = err?.message?.includes('Unauthorized') || err?.message?.includes('Forbidden') ? 403 : 400;
-      return res.status(status).json({ error: err?.message || "Failed to approve supplier mapping" });
+      const sanitized = sanitizeSupplierApprovalError(err);
+      return res.status(sanitized.status).json({ error: sanitized.error });
     }
   });
 

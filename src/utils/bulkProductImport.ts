@@ -3,6 +3,13 @@ import { Product, Supplier } from '../types';
 import { filterTenantScoped } from './inventory';
 import { roundMoney } from './paymentUtils';
 import { isSupplierActive, normalizeSupplierName } from '../services/reorderEngine';
+import {
+  inspectWorksheetBounds,
+  MAX_SPREADSHEET_COLS,
+  MAX_SPREADSHEET_ROWS,
+  MAX_SPREADSHEET_SHEETS,
+  sanitizeSpreadsheetCell
+} from './spreadsheetSafety';
 
 export const EXPECTED_TEMPLATE_HEADERS = [
   'Product Name',
@@ -232,10 +239,19 @@ export function selectProductImportSheet(wb: XLSX.WorkBook): {
     colIndexByField: Partial<Record<CanonicalImportField, number>>;
     matchedFieldCount: number;
   } | null;
+  boundsError?: string;
 } {
   const sheetNames = wb.SheetNames || [];
   if (sheetNames.length === 0) {
     return { sheetName: '', rows2D: [], headerMatch: null };
+  }
+  if (sheetNames.length > MAX_SPREADSHEET_SHEETS) {
+    return {
+      sheetName: sheetNames[0],
+      rows2D: [],
+      headerMatch: null,
+      boundsError: `Workbook contains ${sheetNames.length} worksheets, exceeding the maximum allowed ${MAX_SPREADSHEET_SHEETS}.`
+    };
   }
 
   const normalizedName = (name: string) => name.trim().toLowerCase().replace(/\s+/g, ' ');
@@ -272,11 +288,27 @@ export function selectProductImportSheet(wb: XLSX.WorkBook): {
   for (const name of orderedNames) {
     const ws = wb.Sheets[name];
     if (!ws) continue;
-    const rows2D = XLSX.utils.sheet_to_json<unknown[]>(ws, {
+    const bounds = inspectWorksheetBounds(ws, name, {
+      maxRows: MAX_SPREADSHEET_ROWS + 25,
+      maxCols: MAX_SPREADSHEET_COLS
+    });
+    if ('error' in bounds) {
+      return {
+        sheetName: name,
+        rows2D: [],
+        headerMatch: null,
+        boundsError: bounds.error
+      };
+    }
+
+    const rawRows2D = XLSX.utils.sheet_to_json<unknown[]>(ws, {
       header: 1,
       defval: '',
       blankrows: true
     });
+    const rows2D = rawRows2D.map(row =>
+      Array.isArray(row) ? row.map(cell => sanitizeSpreadsheetCell(cell)) : []
+    );
     const headerMatch = detectHeaderRowInRows2D(rows2D);
     if (headerMatch) {
       return { sheetName: name, rows2D, headerMatch };
@@ -292,8 +324,24 @@ export function selectProductImportSheet(wb: XLSX.WorkBook): {
 
   const fallbackName = orderedNames[0];
   const fallbackWs = wb.Sheets[fallbackName];
+  if (fallbackWs) {
+    const bounds = inspectWorksheetBounds(fallbackWs, fallbackName, {
+      maxRows: MAX_SPREADSHEET_ROWS + 25,
+      maxCols: MAX_SPREADSHEET_COLS
+    });
+    if ('error' in bounds) {
+      return {
+        sheetName: fallbackName,
+        rows2D: [],
+        headerMatch: null,
+        boundsError: bounds.error
+      };
+    }
+  }
   const fallbackRows2D = fallbackWs
-    ? XLSX.utils.sheet_to_json<unknown[]>(fallbackWs, { header: 1, defval: '', blankrows: true })
+    ? XLSX.utils
+        .sheet_to_json<unknown[]>(fallbackWs, { header: 1, defval: '', blankrows: true })
+        .map(row => (Array.isArray(row) ? row.map(cell => sanitizeSpreadsheetCell(cell)) : []))
     : [];
   return {
     sheetName: fallbackName,
@@ -398,6 +446,18 @@ export function parseAndValidateProductWorkbook(
   }
 
   const selection = selectProductImportSheet(wb);
+  if (selection.boundsError) {
+    return {
+      sheetName: selection.sheetName,
+      headerRowNumber: 0,
+      totalDataRows: 0,
+      skippedBlankRows: 0,
+      validRows: [],
+      rowErrors: [],
+      unmatchedSuppliers: [],
+      schemaError: selection.boundsError
+    };
+  }
   if (!selection.sheetName) {
     return {
       sheetName: '',

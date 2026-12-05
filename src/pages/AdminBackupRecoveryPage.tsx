@@ -277,7 +277,7 @@ export default function AdminBackupRecoveryPage() {
     setActionInProgressBackupId(rec.id);
     try {
       const payload = await backupService.getBackupPayloadById(rec.id);
-      const fileName = `SiteFlow_${rec.backupType ? rec.backupType.replace(/\s+/g, '_') : 'Backup'}_${rec.id}.json`;
+      const fileName = `Kirana_${rec.backupType ? rec.backupType.replace(/\s+/g, '_') : 'Backup'}_${rec.id}.json`;
       backupService.downloadBackup(payload, fileName);
       toast.success(`Backup downloaded: ${fileName}`);
     } catch (err: any) {
@@ -1663,14 +1663,14 @@ export default function AdminBackupRecoveryPage() {
                         </div>
 
                         <div className="p-2.5 rounded-lg border border-slate-100 bg-slate-50 flex items-start gap-2">
-                          {restoreSummary.postVerification?.projectChain?.valid ? (
+                          {restoreSummary.postVerification?.projectPrPo?.valid ? (
                             <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
                           ) : (
                             <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                           )}
                           <div>
-                            <span className="font-bold text-slate-900">Project → PR → PO Linkages</span>
-                            <p className="text-slate-600 text-[11px] mt-0.5">{restoreSummary.postVerification?.projectChain?.summary || 'No data'}</p>
+                            <span className="font-bold text-slate-900">Retail Tenant &amp; Reorder Linkages</span>
+                            <p className="text-slate-600 text-[11px] mt-0.5">{restoreSummary.postVerification?.projectPrPo?.summary || 'No data'}</p>
                           </div>
                         </div>
                       </div>
@@ -2484,7 +2484,7 @@ export default function AdminBackupRecoveryPage() {
               <div className="p-4 border-t border-slate-200 bg-slate-50 flex flex-col sm:flex-row justify-between items-center gap-2">
                 <Button 
                   onClick={() => {
-                    const fileName = `SiteFlow_${backup.backupType ? backup.backupType.replace(/\s+/g, '_') : 'Backup'}_${backup.id}.json`;
+                    const fileName = `Kirana_${backup.backupType ? backup.backupType.replace(/\s+/g, '_') : 'Backup'}_${backup.id}.json`;
                     backupService.downloadBackup(payload, fileName);
                     toast.success('Backup file download initiated');
                   }}
