@@ -48,7 +48,11 @@ export function validateEnv(
   const geminiApiKey = envObj.GEMINI_API_KEY;
 
   // OLOSTEP_API_KEY (Optional - used for Live Supplier Intelligence)
-  const olostepApiKey = envObj.OLOSTEP_API_KEY;
+  const rawOlostepKey = envObj.OLOSTEP_API_KEY;
+  const olostepApiKey =
+    typeof rawOlostepKey === 'string' && rawOlostepKey.trim().length > 0
+      ? rawOlostepKey.trim()
+      : undefined;
 
   // Firebase credentials check
   const requireFirebase = options?.requireFirebase ?? (nodeEnv === 'production');

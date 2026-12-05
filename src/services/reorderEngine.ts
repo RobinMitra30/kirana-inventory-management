@@ -11,14 +11,14 @@ import {
   GRN,
   ReorderApprovalRecord,
   MAIN_WAREHOUSE_PROJECT_ID
-} from '../types';
+} from '../types.js';
 import {
   calculateStockForProduct,
   buildStockCalculationIndex,
   filterTenantScoped,
   isActiveCatalogProduct,
   getRetailReorderThreshold
-} from '../utils/inventory';
+} from '../utils/inventory.js';
 
 export interface ReorderCalculationOptions {
   salesInvoices?: SalesInvoice[];

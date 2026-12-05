@@ -15,7 +15,7 @@ import {
   redactSecrets
 } from '../../server/services/olostepService';
 import { createApp } from '../../server';
-import vercelApiHandler from '../../api/[...path]';
+import vercelApiHandler from '../../api/index';
 import {
   StructuredSupplierCandidate,
   Supplier,
@@ -610,32 +610,39 @@ async function runAllTests() {
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 
     try {
-      // Scenario A: Missing OLOSTEP_API_KEY
+      // Scenario A: Missing OLOSTEP_API_KEY (including Vercel rewrite query parameter restoration)
       delete process.env.OLOSTEP_API_KEY;
       olostepService.setApiKey(undefined);
 
-      const missingStatusRes = await fetch(`${baseUrl}/api/supplier-intelligence/status`);
+      const missingStatusRes = await fetch(`${baseUrl}/api/index?__vercel_api_path=supplier-intelligence/status`);
       assert.equal(missingStatusRes.status, 200);
       const missingStatusBody = await missingStatusRes.json();
       assert.equal(missingStatusBody.isConfigured, false);
+      assert.equal(missingStatusBody.status, 'missing_key');
       assert.equal(missingStatusBody.service, 'Olostep Live Web Data');
 
-      const missingHealthRes = await fetch(`${baseUrl}/api/health`);
+      const missingHealthRes = await fetch(`${baseUrl}/api/index?__vercel_api_path=health`);
       assert.equal(missingHealthRes.status, 200);
       const missingHealthBody = await missingHealthRes.json();
       assert.equal(missingHealthBody.services?.olostepConfigured, false);
 
-      // Scenario B: Configured OLOSTEP_API_KEY
+      // Scenario B: Configured OLOSTEP_API_KEY (direct path & Vercel rewritten multi-segment paths)
       const fakeSecret = 'olo_vercel_prod_secret_987654';
       process.env.OLOSTEP_API_KEY = fakeSecret;
       olostepService.setApiKey(fakeSecret);
 
-      const configuredStatusRes = await fetch(`${baseUrl}/api/supplier-intelligence/status`);
+      const configuredStatusRes = await fetch(`${baseUrl}/api/index?__vercel_api_path=supplier-intelligence/status`);
       assert.equal(configuredStatusRes.status, 200);
       const configuredStatusText = await configuredStatusRes.text();
       const configuredStatusBody = JSON.parse(configuredStatusText);
       assert.equal(configuredStatusBody.isConfigured, true);
+      assert.equal(configuredStatusBody.status, 'configured');
       assert.equal(configuredStatusText.includes(fakeSecret), false, 'Secret key must never appear in status response');
+
+      const liveHealthRes = await fetch(`${baseUrl}/api/index?__vercel_api_path=health/live`);
+      assert.equal(liveHealthRes.status, 200);
+      const liveHealthBody = await liveHealthRes.json();
+      assert.equal(liveHealthBody.status, 'alive');
 
       const configuredHealthRes = await fetch(`${baseUrl}/api/health`);
       assert.equal(configuredHealthRes.status, 200);

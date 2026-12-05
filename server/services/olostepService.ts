@@ -8,8 +8,8 @@ import {
   SupplierMappingApprovalPayload,
   Supplier,
   SupplierProductMapping
-} from '../../src/types';
-import { isValidPublicWebUrl } from '../security/securityHelpers';
+} from '../../src/types.js';
+import { isValidPublicWebUrl } from '../security/securityHelpers.js';
 
 export interface OlostepResearchInput {
   shopId: string;
@@ -629,6 +629,11 @@ export class OlostepService {
       if (!response.ok) {
         const errorText = await response.text().catch(() => '');
         const safeText = redactSecrets(errorText.slice(0, 300), key);
+        console.warn(
+          `[Olostep] POST /v1/${endpoint} failed: HTTP ${response.status} (${durationMs}ms)` +
+          (headerRequestId ? ` requestId=${headerRequestId}` : '') +
+          (safeText ? ` detail=${safeText}` : '')
+        );
         const errObj: any = new Error(
           `Olostep /v1/${endpoint} returned HTTP ${response.status}: ${safeText}`
         );
@@ -652,6 +657,11 @@ export class OlostepService {
             ? data.result.credits_consumed
             : null;
 
+      console.info(
+        `[Olostep] POST /v1/${endpoint} succeeded: HTTP ${response.status} (${durationMs}ms)` +
+        (requestId ? ` requestId=${requestId}` : '')
+      );
+
       return {
         status: response.status,
         durationMs,
@@ -663,6 +673,7 @@ export class OlostepService {
       clearTimeout(timer);
       const durationMs = Date.now() - startTime;
       if (err.name === 'AbortError' || /aborted|timed out/i.test(err.message || '')) {
+        console.warn(`[Olostep] POST /v1/${endpoint} timeout after ${durationMs}ms (limit ${timeoutMs}ms)`);
         const timeoutErr: any = new Error(`Olostep /v1/${endpoint} timed out after ${timeoutMs}ms`);
         timeoutErr.code = 'PROVIDER_TIMEOUT';
         timeoutErr.status = 504;
@@ -671,6 +682,11 @@ export class OlostepService {
       }
       err.message = redactSecrets(err.message || 'Olostep API request failed', key);
       if (!err.durationMs) err.durationMs = durationMs;
+      if (!err.status) {
+        console.error(
+          `[Olostep] POST /v1/${endpoint} network error (${durationMs}ms): ${err.message}`
+        );
+      }
       throw err;
     }
   }

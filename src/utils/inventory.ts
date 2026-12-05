@@ -9,8 +9,8 @@ import {
   Stock,
   GoodsReceiptLineItem,
   SalesInvoiceLineItem
-} from '../types';
-import { safeNum } from '../lib/utils';
+} from '../types.js';
+import { safeNum } from '../lib/utils.js';
 
 export interface StockInfo {
   currentStock: number;

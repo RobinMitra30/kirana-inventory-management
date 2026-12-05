@@ -5,8 +5,8 @@ import cors from "cors";
 import admin from "firebase-admin";
 import { getFirestore as getAdminFirestore } from "firebase-admin/firestore";
 import { GoogleGenAI } from "@google/genai";
-import { computeRetailInventoryRows } from "./src/utils/inventory";
-import { ReorderCalculationEngine } from "./src/services/reorderEngine";
+import { computeRetailInventoryRows } from "./src/utils/inventory.js";
+import { ReorderCalculationEngine } from "./src/services/reorderEngine.js";
 import {
   Product,
   Stock,
@@ -18,24 +18,24 @@ import {
   SalesRecord,
   SalesInvoice,
   SalesReturn
-} from "./src/types";
-import { loadConfig } from "./src/server/config/env";
+} from "./src/types.js";
+import { loadConfig } from "./src/server/config/env.js";
 import {
   authorizePasswordResetRequest,
   isAllowedCorsOrigin,
   isValidPublicWebUrl,
   resolveSafeBackupPath,
   validateManagedUserCreateRequest
-} from "./server/security/securityHelpers";
+} from "./server/security/securityHelpers.js";
 import {
   authorizeSupplierMappingApproval,
   sanitizeSupplierApprovalError
-} from "./server/security/supplierApprovalAuth";
+} from "./server/security/supplierApprovalAuth.js";
 
 // Load and validate configuration on startup (fail-fast)
 const config = loadConfig();
 
-import { olostepService } from "./server/services/olostepService";
+import { olostepService, redactSecrets } from "./server/services/olostepService.js";
 if (config.olostepApiKey) {
   olostepService.setApiKey(config.olostepApiKey);
 }
@@ -905,10 +905,15 @@ ${JSON.stringify(shopContext, null, 2)}`;
 
   // Olostep Supplier Intelligence endpoints
   app.get("/api/supplier-intelligence/status", (_req, res) => {
+    const isConfigured = olostepService.isConfigured();
+    const runtime = (process.env.VERCEL === "1" || process.env.VERCEL === "true") ? "vercel" : "node";
+    console.info("[SupplierIntelligence] Status check", { isConfigured, runtime });
     return res.status(200).json({
-      isConfigured: olostepService.isConfigured(),
+      isConfigured,
+      status: isConfigured ? "configured" : "missing_key",
       service: "Olostep Live Web Data",
-      endpoints: ["/v1/answers", "/v1/searches", "/v1/scrapes"]
+      endpoints: ["/v1/answers", "/v1/searches", "/v1/scrapes"],
+      runtime
     });
   });
 
@@ -934,10 +939,21 @@ ${JSON.stringify(shopContext, null, 2)}`;
         forceFresh: Boolean(forceFresh)
       });
 
+      console.info("[SupplierIntelligence] Research completed", {
+        traceStatus: result.trace?.status,
+        httpStatus: result.trace?.httpStatus ?? null,
+        durationMs: result.trace?.durationMs ?? null,
+        candidatesCount: result.candidates?.length ?? 0
+      });
+
       return res.status(200).json(result);
     } catch (err: any) {
-      console.error("Supplier research endpoint error:", err);
-      return res.status(500).json({ error: err?.message || "Internal error during supplier research" });
+      const safeMessage = redactSecrets(err?.message || "Internal error during supplier research", process.env.OLOSTEP_API_KEY);
+      console.error("[SupplierIntelligence] Research endpoint error:", {
+        status: typeof err?.status === "number" ? err.status : 500,
+        message: safeMessage
+      });
+      return res.status(500).json({ error: safeMessage || "Internal error during supplier research" });
     }
   });
 
