@@ -10,15 +10,17 @@ import {
   Sparkles,
   ShieldCheck,
   Plus,
-  RefreshCw
+  RefreshCw,
+  IndianRupee
 } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '@/lib/auth-context';
-import { Product, PurchaseOrder, Stock, Supplier, StockMovement, GRN, MAIN_WAREHOUSE_PROJECT_ID } from '@/types';
-import { ProductService, POService, InventoryService, SupplierService, MovementService, GRNService } from '@/services/store';
+import { Product, PurchaseOrder, Stock, Supplier, StockMovement, GRN, SalesInvoice, SalesRecord, SalesReturn, SalesImport, MAIN_WAREHOUSE_PROJECT_ID } from '@/types';
+import { ProductService, POService, InventoryService, SupplierService, MovementService, GRNService, SalesBillingService, SalesImportService } from '@/services/store';
 import { calculateStockForProduct, filterTenantScoped } from '@/utils/inventory';
+import { computeSalesAnalytics } from '@/utils/salesAnalytics';
 import { formatDateIndian } from "@/utils/dateFormatter";
 
 export default function Dashboard() {
@@ -32,6 +34,10 @@ export default function Dashboard() {
   const [movements, setMovements] = useState<StockMovement[]>([]);
   const [grns, setGrns] = useState<GRN[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [salesInvoices, setSalesInvoices] = useState<SalesInvoice[]>([]);
+  const [salesReturns, setSalesReturns] = useState<SalesReturn[]>([]);
+  const [salesRecords, setSalesRecords] = useState<SalesRecord[]>([]);
+  const [salesImports, setSalesImports] = useState<SalesImport[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -46,6 +52,10 @@ export default function Dashboard() {
       setMovements([]);
       setGrns([]);
       setSuppliers([]);
+      setSalesInvoices([]);
+      setSalesReturns([]);
+      setSalesRecords([]);
+      setSalesImports([]);
       setLoading(false);
       return;
     }
@@ -74,6 +84,18 @@ export default function Dashboard() {
     const unsubSuppliers = SupplierService.subscribe(shopId, (items) => {
       if (isActive) setSuppliers(items);
     });
+    const unsubInvoices = SalesBillingService.subscribeInvoices(shopId, (items) => {
+      if (isActive) setSalesInvoices(items);
+    });
+    const unsubReturns = SalesBillingService.subscribeReturns(shopId, (items) => {
+      if (isActive) setSalesReturns(items);
+    });
+    const unsubSalesRecords = SalesImportService.subscribeSalesRecords(shopId, (items) => {
+      if (isActive) setSalesRecords(items);
+    });
+    const unsubSalesImports = SalesImportService.subscribeImports(shopId, (items) => {
+      if (isActive) setSalesImports(items);
+    });
 
     const timer = setTimeout(() => {
       if (isActive) setLoading(false);
@@ -87,6 +109,10 @@ export default function Dashboard() {
       unsubMovements();
       unsubGrns();
       unsubSuppliers();
+      unsubInvoices();
+      unsubReturns();
+      unsubSalesRecords();
+      unsubSalesImports();
       clearTimeout(timer);
     };
   }, [authLoading, shopId]);
@@ -134,6 +160,14 @@ export default function Dashboard() {
   });
 
   const recentOrders = [...scopedPOs].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()).slice(0, 5);
+  const salesOverview = computeSalesAnalytics({
+    shopId,
+    products: scopedProducts,
+    salesInvoices,
+    salesReturns,
+    salesRecords,
+    salesImports
+  }).overview;
 
   return (
     <div className="space-y-6 sm:space-y-8 pb-12 antialiased">
@@ -169,8 +203,30 @@ export default function Dashboard() {
         </div>
       </div>
 
-      {/* 2. Inventory Overview Area (Cards) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
+      {/* 2. Inventory & Sales Overview Area (Cards) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 sm:gap-5">
+        <Card 
+          onClick={() => navigate('/billing/reports')}
+          className="rounded-3xl border-none shadow-xl shadow-teal-950/2 bg-white/60 backdrop-blur-md hover:scale-[1.02] transition-all cursor-pointer group"
+        >
+          <CardContent className="p-6 flex flex-col justify-between h-36">
+            <div className="flex justify-between items-start">
+              <p className="text-xs uppercase tracking-wider text-slate-500 font-bold">Total Sales</p>
+              <div className="w-10 h-10 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center font-bold group-hover:bg-emerald-600 group-hover:text-white transition-colors">
+                <IndianRupee className="w-5 h-5" />
+              </div>
+            </div>
+            <div>
+              <h3 className="text-2xl font-black text-slate-900 font-mono tabular-nums">
+                ₹{salesOverview.totalRevenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+              </h3>
+              <p className="text-[11px] text-slate-500 font-medium mt-0.5 tabular-nums">
+                {salesOverview.totalUnitsSold.toLocaleString()} units ({salesOverview.posTransactionCount} POS · {salesOverview.importedRecordCount} Imported)
+              </p>
+            </div>
+          </CardContent>
+        </Card>
+
         <Card 
           onClick={() => navigate('/products')}
           className="rounded-3xl border-none shadow-xl shadow-teal-950/2 bg-white/60 backdrop-blur-md hover:scale-[1.02] transition-all cursor-pointer group"

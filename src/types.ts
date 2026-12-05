@@ -1283,9 +1283,12 @@ export interface SalesImport {
   totalRows: number;
   validRows: number;
   invalidRows: number;
+  failedRows?: number;
+  skippedRows?: number;
   unmatchedRows: number;
   duplicateRows: number;
   status: 'PREVIEW' | 'PROCESSING' | 'APPLIED' | 'FAILED';
+  rowErrors?: ImportRowError[];
   createdBy: string;
   createdAt: string;
   appliedAt?: string;

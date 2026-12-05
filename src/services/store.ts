@@ -51,8 +51,27 @@ import {
   getEligiblePurchaseReturnItems,
   getEligibleSalesReturnItems
 } from '../utils/returns';
+import {
+  findPossibleProductDuplicates,
+  normalizeProductName,
+  normalizeSku
+} from '../utils/salesProductDiscovery';
 
 export { calculateMovementChange };
+
+export interface DiscoveryBatchWriteOp {
+  collectionName: 'products' | 'stocks' | 'stockMovements' | 'auditLogEvents';
+  docId: string;
+  data: Record<string, any>;
+}
+
+export interface DiscoveryCatalogAdapter {
+  listShopProducts: (shopId: string) => Promise<Product[]>;
+  generateDocId: (collectionName: 'products' | 'stocks' | 'stockMovements' | 'auditLogEvents') => string;
+  commitBatch: (ops: DiscoveryBatchWriteOp[]) => Promise<void>;
+}
+
+const inFlightDiscoveryKeys = new Set<string>();
 
 export interface SubscriptionOptions {
   shopId?: string;
@@ -462,6 +481,291 @@ export const ProductService = {
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'products');
       throw err;
+    }
+  },
+  createDiscoveredProducts: async (
+    items: Array<{
+      groupKey: string;
+      product: Omit<Product, 'id'>;
+      openingStock?: number;
+      allowSimilarCreate?: boolean;
+    }>,
+    options: {
+      shopId: string;
+      user?: { uid?: string; name?: string; email?: string };
+      adapter?: DiscoveryCatalogAdapter;
+    }
+  ): Promise<{
+    created: Array<{ groupKey: string; product: Product }>;
+    duplicateConflicts: Array<{
+      groupKey: string;
+      reason: string;
+      existingProduct: Product;
+    }>;
+    failed: Array<{ groupKey: string; error: string }>;
+  }> => {
+    const cleanShopId = String(options?.shopId || '').trim();
+    if (!cleanShopId) {
+      throw new Error('Shop ID is required to create discovered products.');
+    }
+    if (!Array.isArray(items) || items.length === 0) {
+      return { created: [], duplicateConflicts: [], failed: [] };
+    }
+
+    const adapter: DiscoveryCatalogAdapter = options?.adapter || {
+      listShopProducts: async (targetShopId: string) => {
+        const snap = await getDocs(
+          query(collection(db, 'products'), where('shopId', '==', targetShopId))
+        );
+        return snap.docs.map((d) => ({ id: d.id, ...d.data() } as Product));
+      },
+      generateDocId: (colName) => doc(collection(db, colName)).id,
+      commitBatch: async (ops) => {
+        for (let i = 0; i < ops.length; i += 400) {
+          const chunk = ops.slice(i, i + 400);
+          const batch = writeBatch(db);
+          for (const op of chunk) {
+            batch.set(doc(db, op.collectionName, op.docId), cleanObject(op.data));
+          }
+          await batch.commit();
+        }
+      }
+    };
+
+    const lockedKeys: string[] = [];
+    const itemsToProcess: typeof items = [];
+    const failed: Array<{ groupKey: string; error: string }> = [];
+
+    for (const item of items) {
+      const skuKey = normalizeSku(item.product.sku);
+      const nameKey = normalizeProductName(item.product.name);
+      const lockKey = `${cleanShopId}::${skuKey || nameKey || item.groupKey}`;
+      if (inFlightDiscoveryKeys.has(lockKey)) {
+        failed.push({
+          groupKey: item.groupKey,
+          error: 'Product creation is already in progress for this item.'
+        });
+        continue;
+      }
+      inFlightDiscoveryKeys.add(lockKey);
+      lockedKeys.push(lockKey);
+      itemsToProcess.push(item);
+    }
+
+    try {
+      const existingProducts = await adapter.listShopProducts(cleanShopId);
+      const workingCatalog: Product[] = existingProducts.filter((p) => !p.isDeleted);
+
+      const created: Array<{ groupKey: string; product: Product }> = [];
+      const duplicateConflicts: Array<{
+        groupKey: string;
+        reason: string;
+        existingProduct: Product;
+      }> = [];
+      const batchOps: DiscoveryBatchWriteOp[] = [];
+      const now = new Date().toISOString();
+      const actorUid = options?.user?.uid || auth.currentUser?.uid || 'system';
+      const actorName = options?.user?.name || options?.user?.email || 'Store User';
+
+      for (const item of itemsToProcess) {
+        const itemShopId = String(item.product.shopId || cleanShopId).trim();
+        if (itemShopId !== cleanShopId) {
+          failed.push({
+            groupKey: item.groupKey,
+            error: `Cross-tenant product rejected (${itemShopId} !== ${cleanShopId})`
+          });
+          continue;
+        }
+
+        const cleanSku = String(item.product.sku || '').trim();
+        const cleanName = String(item.product.name || '').trim();
+        const cleanCategory = String(item.product.category || '').trim();
+        const cleanUom = String(item.product.uom || '').trim();
+        const purchasePrice = Number(item.product.purchasePrice);
+        const sellingPrice = Number(item.product.sellingPrice ?? item.product.unitPrice);
+
+        if (!cleanSku || !cleanName || !cleanCategory || !cleanUom) {
+          failed.push({
+            groupKey: item.groupKey,
+            error: 'SKU, Product Name, Category, and Unit are mandatory.'
+          });
+          continue;
+        }
+
+        if (!Number.isFinite(purchasePrice) || purchasePrice < 0 || !Number.isFinite(sellingPrice) || sellingPrice <= 0) {
+          failed.push({
+            groupKey: item.groupKey,
+            error: 'Valid Purchase Price and Selling Price are mandatory.'
+          });
+          continue;
+        }
+
+        const duplicates = findPossibleProductDuplicates(
+          {
+            sku: cleanSku,
+            name: cleanName,
+            barcode: item.product.barcode
+          },
+          workingCatalog,
+          cleanShopId
+        );
+
+        const blockingMatch =
+          duplicates.find((d) => d.isHardBlock) ||
+          (!item.allowSimilarCreate ? duplicates[0] : undefined);
+
+        if (blockingMatch) {
+          duplicateConflicts.push({
+            groupKey: item.groupKey,
+            reason: blockingMatch.label,
+            existingProduct: blockingMatch.product
+          });
+          continue;
+        }
+
+        const openingStock = Math.max(0, safeNum(item.openingStock ?? item.product.openingStock ?? 0));
+        const minStockLevel = Math.max(0, safeNum(item.product.minStockLevel ?? 5));
+        const productId = adapter.generateDocId('products');
+
+        const productData: Product = {
+          ...item.product,
+          id: productId,
+          shopId: cleanShopId,
+          sku: cleanSku,
+          name: cleanName,
+          category: cleanCategory,
+          subcategory: String(item.product.subcategory || '').trim() || 'General',
+          uom: cleanUom,
+          purchasePrice: roundMoney(purchasePrice),
+          sellingPrice: roundMoney(sellingPrice),
+          unitPrice: roundMoney(sellingPrice),
+          minStockLevel,
+          reorderLevel: minStockLevel,
+          openingStock,
+          description:
+            String(item.product.description || '').trim() ||
+            `Created via Sales Import product discovery (${cleanSku})`,
+          status: 'ACTIVE',
+          isActive: true,
+          createdAt: now,
+          updatedAt: now
+        };
+
+        batchOps.push({
+          collectionName: 'products',
+          docId: productId,
+          data: {
+            ...productData,
+            createdBy: actorUid
+          }
+        });
+
+        // Opening stock defaults to 0; only initialize stocks & ledger when user explicitly enters > 0
+        if (openingStock > 0) {
+          const unitCost = roundMoney(purchasePrice);
+          const stockDocId = getCanonicalStockDocId(cleanShopId, productId, MAIN_WAREHOUSE_PROJECT_ID);
+
+          batchOps.push({
+            collectionName: 'stocks',
+            docId: stockDocId,
+            data: {
+              shopId: cleanShopId,
+              projectId: MAIN_WAREHOUSE_PROJECT_ID,
+              warehouseId: MAIN_WAREHOUSE_PROJECT_ID,
+              productId,
+              productName: cleanName,
+              sku: cleanSku,
+              uom: cleanUom,
+              physicalStock: openingStock,
+              quantity: openingStock,
+              availableStock: openingStock,
+              reservedStock: 0,
+              unitCost,
+              inventoryValue: roundMoney(openingStock * unitCost),
+              ledgerSynced: true,
+              lastUpdated: now,
+              updatedAt: now
+            }
+          });
+
+          const movementId = adapter.generateDocId('stockMovements');
+          batchOps.push({
+            collectionName: 'stockMovements',
+            docId: movementId,
+            data: {
+              id: movementId,
+              shopId: cleanShopId,
+              productId,
+              materialId: productId,
+              productName: cleanName,
+              materialName: cleanName,
+              sku: cleanSku,
+              uom: cleanUom,
+              projectId: MAIN_WAREHOUSE_PROJECT_ID,
+              warehouseId: MAIN_WAREHOUSE_PROJECT_ID,
+              projectName: 'Main Store',
+              type: MovementType.OPENING_STOCK,
+              quantity: openingStock,
+              currentStock: openingStock,
+              unitCost,
+              referenceType: 'SALES_IMPORT_PRODUCT_DISCOVERY',
+              referenceId: productId,
+              remarks: `Opening stock initialized during Sales Import product creation (${openingStock} ${cleanUom})`,
+              userId: actorUid,
+              userName: actorName,
+              createdAt: now,
+              updatedAt: now
+            }
+          });
+        }
+
+        const auditId = adapter.generateDocId('auditLogEvents');
+        batchOps.push({
+          collectionName: 'auditLogEvents',
+          docId: auditId,
+          data: {
+            eventId: auditId,
+            shopId: cleanShopId,
+            eventType: 'PRODUCT_CREATED',
+            entityType: 'Product',
+            entityId: productId,
+            description: `Created product "${cleanName}" (${cleanSku}) via Sales Import auto-discovery`,
+            performedBy: actorUid,
+            performedByName: actorName,
+            timestamp: now,
+            metadata: {
+              source: 'SALES_IMPORT_AUTO_DISCOVERY',
+              sku: cleanSku,
+              category: cleanCategory,
+              uom: cleanUom,
+              purchasePrice: roundMoney(purchasePrice),
+              sellingPrice: roundMoney(sellingPrice),
+              openingStock
+            }
+          }
+        });
+
+        workingCatalog.push(productData);
+        created.push({ groupKey: item.groupKey, product: productData });
+      }
+
+      if (batchOps.length > 0) {
+        await adapter.commitBatch(batchOps);
+        if (!options?.adapter) {
+          notifyInventoryUpdated(cleanShopId);
+        }
+      }
+
+      return { created, duplicateConflicts, failed };
+    } catch (err) {
+      if (!options?.adapter) {
+        handleFirestoreError(err, OperationType.CREATE, 'products');
+      }
+      throw err;
+    } finally {
+      for (const lockKey of lockedKeys) {
+        inFlightDiscoveryKeys.delete(lockKey);
+      }
     }
   },
   update: async (id: string, product: Partial<Product>) => {
@@ -4486,24 +4790,40 @@ export const ReorderEngineService = {
   }
 };
 
+export interface SalesImportPersistenceAdapter {
+  hasAppliedImportWithHash: (shopId: string, fileHash: string) => Promise<boolean>;
+  persistImportAndRecords: (
+    importDoc: SalesImport,
+    records: SalesRecord[]
+  ) => Promise<string>;
+}
+
 export const SalesImportService = {
   subscribeImports: (shopId: string, callback: (imports: SalesImport[]) => void) => {
-    if (!shopId) {
+    const cleanShopId = shopId?.trim();
+    if (!cleanShopId) {
       callback([]);
       return () => {};
     }
-    const q = query(collection(db, 'salesImports'), where('shopId', '==', shopId));
+    const q = query(collection(db, 'salesImports'), where('shopId', '==', cleanShopId));
     return onSnapshot(q, (snapshot) => {
       const list = snapshot.docs.map(d => ({ importId: d.id, ...d.data() } as SalesImport));
-      callback(list);
+      callback(
+        list.sort(
+          (a, b) =>
+            (new Date(b.appliedAt || b.createdAt || 0).getTime() || 0) -
+            (new Date(a.appliedAt || a.createdAt || 0).getTime() || 0)
+        )
+      );
     }, (err) => handleFirestoreError(err, OperationType.LIST, 'salesImports'));
   },
   subscribeSalesRecords: (shopId: string, callback: (records: SalesRecord[]) => void) => {
-    if (!shopId) {
+    const cleanShopId = shopId?.trim();
+    if (!cleanShopId) {
       callback([]);
       return () => {};
     }
-    const q = query(collection(db, 'salesRecords'), where('shopId', '==', shopId));
+    const q = query(collection(db, 'salesRecords'), where('shopId', '==', cleanShopId));
     return onSnapshot(q, (snapshot) => {
       const list = snapshot.docs.map(d => ({ salesRecordId: d.id, ...d.data() } as SalesRecord));
       callback(list);
@@ -4520,42 +4840,103 @@ export const SalesImportService = {
     const hashArray = Array.from(new Uint8Array(hashBuffer));
     return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
   },
-  applyImport: async (shopId: string, importPayload: SalesImport, validRecords: SalesRecord[], user?: any) => {
-    if (!shopId) throw new Error("Shop ID is required.");
+  applyImport: async (
+    shopId: string,
+    importPayload: SalesImport,
+    validRecords: SalesRecord[],
+    user?: any,
+    options?: { adapter?: SalesImportPersistenceAdapter }
+  ) => {
+    const cleanShopId = String(shopId || '').trim();
+    if (!cleanShopId) throw new Error("Shop ID is required.");
+    if (importPayload.shopId && String(importPayload.shopId).trim() !== cleanShopId) {
+      throw new Error("Cross-tenant sales import rejected: import shopId mismatch.");
+    }
     if (!Array.isArray(validRecords) || validRecords.length === 0) {
       throw new Error("No valid sales records to import.");
     }
     if (validRecords.length > 1000) {
       throw new Error("Sales import exceeds maximum batch limit of 1,000 records per upload.");
     }
-    
-    const existingQ = query(
-      collection(db, 'salesImports'),
-      where('shopId', '==', shopId),
-      where('fileHash', '==', importPayload.fileHash),
-      where('status', '==', 'APPLIED')
+    const crossTenantRecord = validRecords.find(
+      (r) => r.shopId && String(r.shopId).trim() !== cleanShopId
     );
-    const existingSnap = await getDocs(existingQ);
-    if (!existingSnap.empty) {
+    if (crossTenantRecord) {
+      throw new Error("Cross-tenant sales record rejected: record shopId mismatch.");
+    }
+
+    const adapter = options?.adapter;
+    const isDuplicateHash = adapter
+      ? await adapter.hasAppliedImportWithHash(cleanShopId, importPayload.fileHash)
+      : await (async () => {
+          const existingQ = query(
+            collection(db, 'salesImports'),
+            where('shopId', '==', cleanShopId),
+            where('fileHash', '==', importPayload.fileHash),
+            where('status', '==', 'APPLIED')
+          );
+          const existingSnap = await getDocs(existingQ);
+          return !existingSnap.empty;
+        })();
+
+    if (isDuplicateHash) {
       throw new Error("This exact sales file has already been applied. Duplicate import prevented.");
     }
 
     const now = new Date().toISOString();
+    const boundedRowErrors = Array.isArray(importPayload.rowErrors)
+      ? importPayload.rowErrors.slice(0, 150)
+      : [];
+
+    const actorUid = user?.uid || auth.currentUser?.uid || importPayload.createdBy || 'system';
+    const normalizedRecordsSeed = validRecords.map((record) => {
+      const qty = Math.max(0, Number(record.quantitySold) || 0);
+      const unitSellingPrice = Math.max(0, Number(record.unitSellingPrice) || 0);
+      const rawTotal = Number(record.totalSalesAmount);
+      const totalSalesAmount =
+        Number.isFinite(rawTotal) && rawTotal > 0
+          ? Number(rawTotal.toFixed(2))
+          : Number((qty * unitSellingPrice).toFixed(2));
+      return {
+        ...record,
+        shopId: cleanShopId,
+        quantitySold: qty,
+        unitSellingPrice,
+        totalSalesAmount,
+        createdAt: now,
+        createdBy: actorUid
+      };
+    });
+
+    if (adapter) {
+      const importDoc: SalesImport = {
+        ...importPayload,
+        importId: importPayload.importId || '',
+        shopId: cleanShopId,
+        rowErrors: boundedRowErrors,
+        status: 'APPLIED',
+        appliedAt: now,
+        createdBy: actorUid
+      };
+      return await adapter.persistImportAndRecords(importDoc, normalizedRecordsSeed);
+    }
+
     const importRef = doc(collection(db, 'salesImports'));
     const importId = importRef.id;
 
     const finalImportDoc: SalesImport = {
       ...importPayload,
       importId,
-      shopId,
+      shopId: cleanShopId,
+      rowErrors: boundedRowErrors,
       status: 'APPLIED',
       appliedAt: now,
-      createdBy: user?.uid || auth.currentUser?.uid || 'system'
+      createdBy: actorUid
     };
 
     const chunks: SalesRecord[][] = [];
-    for (let i = 0; i < validRecords.length; i += 400) {
-      chunks.push(validRecords.slice(i, i + 400));
+    for (let i = 0; i < normalizedRecordsSeed.length; i += 400) {
+      chunks.push(normalizedRecordsSeed.slice(i, i + 400));
     }
 
     await setDoc(importRef, cleanObject(finalImportDoc));
@@ -4567,10 +4948,10 @@ export const SalesImportService = {
         batch.set(recordRef, cleanObject({
           ...record,
           salesRecordId: recordRef.id,
-          shopId,
+          shopId: cleanShopId,
           importId,
           createdAt: now,
-          createdBy: user?.uid || auth.currentUser?.uid || 'system'
+          createdBy: actorUid
         }));
       }
       await batch.commit();
