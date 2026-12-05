@@ -93,7 +93,12 @@ export function SupplierIntelligenceModal({
   const [isSearching, setIsSearching] = useState(false);
   const [researchResult, setResearchResult] = useState<StructuredSupplierCandidate[]>([]);
   const [activeTrace, setActiveTrace] = useState<SupplierResearchTrace | null>(null);
-  const [serverStatus, setServerStatus] = useState<{ isConfigured: boolean; service: string } | null>(null);
+  const [serverStatus, setServerStatus] = useState<{
+    isConfigured: boolean;
+    service: string;
+    unreachable?: boolean;
+    statusCode?: number;
+  } | null>(null);
   const [activeTab, setActiveTab] = useState<'CANDIDATES' | 'TRACE'>('CANDIDATES');
 
   // Filter candidates
@@ -456,10 +461,20 @@ export function SupplierIntelligenceModal({
 
             {/* Status & Navigation Tabs */}
             <div className="flex items-center gap-3">
-              {serverStatus?.isConfigured ? (
+              {serverStatus === null ? (
+                <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 border border-slate-200 text-slate-600 text-xs font-semibold">
+                  <Clock className="w-3.5 h-3.5 text-slate-500" />
+                  Checking API Status...
+                </div>
+              ) : serverStatus.isConfigured ? (
                 <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 border border-slate-200 text-slate-800 text-xs font-semibold">
                   <span className="w-2 h-2 rounded-full bg-teal-600" />
                   API Key Configured
+                </div>
+              ) : serverStatus.unreachable ? (
+                <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                  Supplier API Unreachable
                 </div>
               ) : (
                 <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">

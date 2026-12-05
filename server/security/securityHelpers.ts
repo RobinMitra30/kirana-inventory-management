@@ -54,7 +54,8 @@ export function resolveSafeBackupPath(
  */
 export function isAllowedCorsOrigin(
   origin: string | undefined,
-  configuredOrigins: string[] = []
+  configuredOrigins: string[] = [],
+  requestHost?: string
 ): boolean {
   if (!origin) return true; // Non-browser / same-origin requests without Origin header
 
@@ -64,6 +65,33 @@ export function isAllowedCorsOrigin(
   try {
     const parsed = new URL(trimmed);
     const host = parsed.hostname.toLowerCase();
+    const originHostWithPort = parsed.host.toLowerCase();
+
+    if (requestHost) {
+      const normalizedReqHost = requestHost.split(',')[0].trim().toLowerCase();
+      if (
+        normalizedReqHost &&
+        originHostWithPort === normalizedReqHost &&
+        (parsed.protocol === 'https:' ||
+          host === 'localhost' ||
+          host === '127.0.0.1')
+      ) {
+        return true;
+      }
+    }
+
+    const vercelHosts = [
+      process.env.VERCEL_URL,
+      process.env.VERCEL_BRANCH_URL,
+      process.env.VERCEL_PROJECT_PRODUCTION_URL,
+    ]
+      .filter((v): v is string => Boolean(v && v.trim()))
+      .map((v) => v.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0]);
+
+    if (parsed.protocol === 'https:' && vercelHosts.includes(host)) {
+      return true;
+    }
+
     if (host === 'localhost' || host === '127.0.0.1') {
       return parsed.protocol === 'http:' || parsed.protocol === 'https:';
     }

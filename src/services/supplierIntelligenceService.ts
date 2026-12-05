@@ -62,13 +62,47 @@ export const SupplierIntelligenceService = {
   /**
    * Checks the status and availability of the Olostep module on the server
    */
-  getStatus: async (): Promise<{ isConfigured: boolean; service: string }> => {
+  getStatus: async (): Promise<{
+    isConfigured: boolean;
+    service: string;
+    unreachable?: boolean;
+    statusCode?: number;
+  }> => {
     try {
       const res = await fetch('/api/supplier-intelligence/status');
-      if (!res.ok) return { isConfigured: false, service: 'Olostep Live Web Data' };
-      return await res.json();
+      if (!res.ok) {
+        return {
+          isConfigured: false,
+          service: 'Olostep Live Web Data',
+          unreachable: true,
+          statusCode: res.status
+        };
+      }
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        return {
+          isConfigured: false,
+          service: 'Olostep Live Web Data',
+          unreachable: true,
+          statusCode: res.status
+        };
+      }
+      const data = await res.json();
+      if (typeof data?.isConfigured !== 'boolean') {
+        return {
+          isConfigured: false,
+          service: 'Olostep Live Web Data',
+          unreachable: true,
+          statusCode: res.status
+        };
+      }
+      return data;
     } catch {
-      return { isConfigured: false, service: 'Olostep Live Web Data' };
+      return {
+        isConfigured: false,
+        service: 'Olostep Live Web Data',
+        unreachable: true
+      };
     }
   },
 

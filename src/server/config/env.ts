@@ -96,9 +96,14 @@ export function validateEnv(
 /**
  * Loads and validates configuration, exiting the process on failure (fail-fast).
  */
-export function loadConfig(envObj: Record<string, string | undefined> = process.env): AppConfig {
+export function loadConfig(
+  envObj: Record<string, string | undefined> = process.env,
+  options?: { requireFirebase?: boolean }
+): AppConfig {
   const isProd = envObj.NODE_ENV === 'production';
-  const { config, errors } = validateEnv(envObj, { requireFirebase: isProd });
+  const isVercel = envObj.VERCEL === '1' || envObj.VERCEL === 'true';
+  const requireFirebase = options?.requireFirebase ?? (isProd && !isVercel);
+  const { config, errors } = validateEnv(envObj, { requireFirebase });
 
   if (errors.length > 0 || !config) {
     console.error("Configuration validation failed:");

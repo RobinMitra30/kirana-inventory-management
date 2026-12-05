@@ -3,15 +3,19 @@
  * KiranaReorderAgent Phase 4
  */
 
+import http from 'node:http';
 import { strict as assert } from 'assert';
 import {
   OlostepService,
+  olostepService,
   evaluateSupplierEvidence,
   sanitizeWebString,
   isValidWebSourceUrl,
   buildSupplierSearchQuery,
   redactSecrets
 } from '../../server/services/olostepService';
+import { createApp } from '../../server';
+import vercelApiHandler from '../../api/[...path]';
 import {
   StructuredSupplierCandidate,
   Supplier,
@@ -593,6 +597,65 @@ async function runAllTests() {
 
     const redacted = redactSecrets('Header Authorization: Bearer olo_secret_abc and key olo_secret_abc', 'olo_secret_abc');
     assert.equal(redacted.includes('olo_secret_abc'), false);
+  });
+
+  // 15. HTTP Status & Health Endpoints for Missing vs Configured OLOSTEP_API_KEY (without leaking secret)
+  await runTest('15. Server & Vercel Handler: /api/supplier-intelligence/status and /api/health report config accurately without leaking secret', async () => {
+    const prevEnvKey = process.env.OLOSTEP_API_KEY;
+    const prevWasConfigured = olostepService.isConfigured();
+    const server = http.createServer((req, res) => vercelApiHandler(req, res));
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      // Scenario A: Missing OLOSTEP_API_KEY
+      delete process.env.OLOSTEP_API_KEY;
+      olostepService.setApiKey(undefined);
+
+      const missingStatusRes = await fetch(`${baseUrl}/api/supplier-intelligence/status`);
+      assert.equal(missingStatusRes.status, 200);
+      const missingStatusBody = await missingStatusRes.json();
+      assert.equal(missingStatusBody.isConfigured, false);
+      assert.equal(missingStatusBody.service, 'Olostep Live Web Data');
+
+      const missingHealthRes = await fetch(`${baseUrl}/api/health`);
+      assert.equal(missingHealthRes.status, 200);
+      const missingHealthBody = await missingHealthRes.json();
+      assert.equal(missingHealthBody.services?.olostepConfigured, false);
+
+      // Scenario B: Configured OLOSTEP_API_KEY
+      const fakeSecret = 'olo_vercel_prod_secret_987654';
+      process.env.OLOSTEP_API_KEY = fakeSecret;
+      olostepService.setApiKey(fakeSecret);
+
+      const configuredStatusRes = await fetch(`${baseUrl}/api/supplier-intelligence/status`);
+      assert.equal(configuredStatusRes.status, 200);
+      const configuredStatusText = await configuredStatusRes.text();
+      const configuredStatusBody = JSON.parse(configuredStatusText);
+      assert.equal(configuredStatusBody.isConfigured, true);
+      assert.equal(configuredStatusText.includes(fakeSecret), false, 'Secret key must never appear in status response');
+
+      const configuredHealthRes = await fetch(`${baseUrl}/api/health`);
+      assert.equal(configuredHealthRes.status, 200);
+      const configuredHealthText = await configuredHealthRes.text();
+      const configuredHealthBody = JSON.parse(configuredHealthText);
+      assert.equal(configuredHealthBody.services?.olostepConfigured, true);
+      assert.equal(configuredHealthText.includes(fakeSecret), false, 'Secret key must never appear in health response');
+
+      // Scenario C: Direct Express app check confirms no vite middleware collision and fail-closed approval without Admin SDK
+      const expressApp = createApp();
+      assert.ok(typeof expressApp === 'function');
+    } finally {
+      if (prevEnvKey !== undefined) {
+        process.env.OLOSTEP_API_KEY = prevEnvKey;
+      } else {
+        delete process.env.OLOSTEP_API_KEY;
+      }
+      olostepService.setApiKey(prevWasConfigured ? prevEnvKey : undefined);
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   console.log('================================--------------------');

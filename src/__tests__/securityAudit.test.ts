@@ -85,6 +85,22 @@ test('4. CORS Origin Validation: Allows expected origins and blocks untrusted ex
   assert.equal(isAllowedCorsOrigin('http://localhost:3000'), true);
   assert.equal(isAllowedCorsOrigin('https://aistudio.google.com'), true);
   assert.equal(isAllowedCorsOrigin('https://demo-app-123.run.app'), true);
+  assert.equal(
+    isAllowedCorsOrigin(
+      'https://kirana-inventory-management-psi.vercel.app',
+      [],
+      'kirana-inventory-management-psi.vercel.app'
+    ),
+    true
+  );
+  assert.equal(
+    isAllowedCorsOrigin(
+      'https://evil-app.vercel.app',
+      [],
+      'kirana-inventory-management-psi.vercel.app'
+    ),
+    false
+  );
   assert.equal(isAllowedCorsOrigin('https://evil-phishing.example.com'), false);
   assert.equal(isAllowedCorsOrigin('http://evil.com:3000'), false);
 });

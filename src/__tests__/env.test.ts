@@ -3,7 +3,7 @@
  */
 
 import { strict as assert } from 'assert';
-import { validateEnv } from '../server/config/env';
+import { loadConfig, validateEnv } from '../server/config/env';
 
 console.log('====================================================');
 console.log('Starting KiranaReorderAgent Environment QA Suite');
@@ -166,6 +166,16 @@ runTest('12. Configured Olostep key extracts successfully', () => {
   assert.equal(errors.length, 0);
   assert.ok(config);
   assert.equal(config?.olostepApiKey, 'olo_live_secret_sample_key');
+});
+
+runTest('13. Vercel production runtime loads OLOSTEP_API_KEY without forcing Firebase Admin credentials', () => {
+  const config = loadConfig({
+    NODE_ENV: 'production',
+    VERCEL: '1',
+    OLOSTEP_API_KEY: 'olo_vercel_prod_key'
+  });
+  assert.equal(config.nodeEnv, 'production');
+  assert.equal(config.olostepApiKey, 'olo_vercel_prod_key');
 });
 
 console.log('================================--------------------');

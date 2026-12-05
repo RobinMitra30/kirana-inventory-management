@@ -1,7 +1,6 @@
 import "dotenv/config";
 import express from "express";
 import path from "path";
-import { createServer as createViteServer } from "vite";
 import cors from "cors";
 import admin from "firebase-admin";
 import { getFirestore as getAdminFirestore } from "firebase-admin/firestore";
@@ -95,24 +94,25 @@ const getConfiguredFirestore = () => {
   return getAdminFirestore(admin.app(), firebaseConfig?.firestoreDatabaseId || "(default)");
 };
 
-async function startServer() {
+export function createApp() {
   const app = express();
-  const PORT = config.port;
 
   const configuredOrigins = String(process.env.ALLOWED_ORIGINS || '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
 
-  app.use(cors({
-    origin: (origin, callback) => {
-      if (isAllowedCorsOrigin(origin, configuredOrigins)) {
-        callback(null, true);
-      } else {
-        callback(new Error('Origin not allowed by CORS policy'));
-      }
-    },
-    credentials: true
+  app.use(cors((req, callback) => {
+    const origin = req.headers.origin as string | undefined;
+    const forwardedHost = req.headers['x-forwarded-host'];
+    const rawHost = Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost;
+    const requestHost = rawHost || req.headers.host;
+
+    if (isAllowedCorsOrigin(origin, configuredOrigins, requestHost)) {
+      callback(null, { origin: true, credentials: true });
+    } else {
+      callback(new Error('Origin not allowed by CORS policy'));
+    }
   }));
   app.use("/api/admin/upload-backup", express.json({ limit: "25mb" }));
   app.use(express.json({ limit: "1mb" }));
@@ -444,7 +444,12 @@ async function startServer() {
       service: "KiranaReorderAgent",
       version: appVersion,
       timestamp: new Date().toISOString(),
-      environment: process.env.NODE_ENV || "development"
+      environment: process.env.NODE_ENV || "development",
+      services: {
+        olostepConfigured: olostepService.isConfigured(),
+        geminiConfigured: Boolean(config.geminiApiKey && config.geminiApiKey.trim().length > 0),
+        firebaseAdminConfigured: initializeAdminSdk(),
+      }
     });
   });
 
@@ -1119,8 +1124,17 @@ ${JSON.stringify(shopContext, null, 2)}`;
     return next(err);
   });
 
-  // Vite middleware for development
-  if (process.env.NODE_ENV !== "production") {
+  return app;
+}
+
+async function startServer() {
+  const app = createApp();
+  const PORT = config.port;
+
+  // Vite middleware for development (only loaded in local non-production server mode)
+  if (process.env.NODE_ENV !== "production" && !process.env.VERCEL) {
+    const vitePkg = "vite";
+    const { createServer: createViteServer } = await import(vitePkg);
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
@@ -1168,4 +1182,12 @@ ${JSON.stringify(shopContext, null, 2)}`;
   process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 }
 
-startServer();
+const isVercelRuntime = process.env.VERCEL === "1" || process.env.VERCEL === "true";
+const isDirectServerEntry = Boolean(
+  process.argv[1] && /(?:^|[/\\])server\.(?:ts|js|cjs|mjs)$/i.test(process.argv[1])
+);
+
+if (!isVercelRuntime && isDirectServerEntry && process.env.DISABLE_SERVER_LISTEN !== "true") {
+  startServer();
+}
+
