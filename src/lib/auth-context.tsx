@@ -121,11 +121,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const login = async (username: string, password: string) => {
-    const sanitizedUsername = username.trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
-    if (!sanitizedUsername) {
-      throw new Error("Invalid username");
+    const trimmed = username.trim();
+    if (!trimmed) {
+      throw new Error("Invalid username or email");
     }
-    const email = `${sanitizedUsername}@system.local`;
+    let email: string;
+    if (trimmed.includes('@')) {
+      email = trimmed.toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        throw new Error("Invalid email address");
+      }
+    } else {
+      const sanitizedUsername = trimmed.toLowerCase().replace(/[^a-z0-9_]/g, '');
+      if (!sanitizedUsername) {
+        throw new Error("Invalid username");
+      }
+      email = `${sanitizedUsername}@system.local`;
+    }
     await signInWithEmailAndPassword(auth, email, password);
   };
 

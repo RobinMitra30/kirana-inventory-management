@@ -48,13 +48,15 @@ export enum UserRole {
   SAFETY_OFFICER = 'SAFETY_OFFICER',
   ESTIMATOR = 'ESTIMATOR',
   OWNER = 'OWNER',
-  STAFF = 'STAFF'
+  STAFF = 'STAFF',
+  DEMO = 'DEMO'
 }
 
 export enum ShopRole {
   OWNER = 'OWNER',
   MANAGER = 'MANAGER',
-  STAFF = 'STAFF'
+  STAFF = 'STAFF',
+  DEMO = 'DEMO'
 }
 
 export interface Shop {

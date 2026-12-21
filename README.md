@@ -18,8 +18,33 @@
 
 ---
 
+## Demo Access – For Judges
+
+You can directly access the live application using the following testing credentials.
+
+**Live Application:**  
+https://kirana-inventory-management-psi.vercel.app/login
+
+**Testing Credentials**
+
+| Field | Details |
+| :--- | :--- |
+| **Email** | `testing@gmail.com` |
+| **Password** | `Testing@1234` |
+
+### Instructions
+1. Open the live application using the link above.
+2. Enter the provided testing email and password.
+3. Click the **Login** button to access the application.
+4. Explore the available modules and test the application's functionality.
+
+> **Note:** These credentials are provided exclusively for project evaluation and demonstration purposes. Please do not modify or delete any existing project data.
+
+---
+
 ## Table of Contents
 
+- [Demo Access – For Judges](#demo-access--for-judges)
 1. [Problem Statement](#1-problem-statement)
 2. [Solution Overview](#2-solution-overview)
 3. [Key Features](#3-key-features)
@@ -70,7 +95,7 @@ KiranaReorderAgent unifies daily store execution and automated replenishment int
 All capabilities below reflect modules implemented and active in the current repository:
 
 ### Core Retail & Inventory Operations
-- **Multi-Tenant Shop Onboarding (`/login`, `/onboarding`):** Username/password (`<username>@system.local`) and Google Sign-In via Firebase Authentication, followed by atomic onboarding creating the tenant shop, `OWNER` profile, and membership binding.
+- **Multi-Tenant Shop Onboarding (`/login`, `/onboarding`):** Username/Email & password (`<username>@system.local` or direct email) and Google Sign-In via Firebase Authentication, followed by atomic onboarding creating the tenant shop, `OWNER` profile, and membership binding.
 - **Role-Aware Dashboard (`/dashboard`):** Live summary of active catalog SKUs, Main Store physical units, active Purchase Orders, active suppliers, low-stock alerts, and recent order activity.
 - **Product Catalog & Bulk Excel/CSV Import (`/products`, `BulkUploadDialog.tsx`):** SKU/barcode catalog with categories, subcategories, HSN codes, GST percentages, MRP, purchase/selling prices, reorder thresholds, and Master Data Management (MDM) lookups. Multi-sheet `.xlsx` / `.xls` / `.csv` bulk onboarding skips instruction tabs, auto-detects headers across 15 fields, deduplicates Name/SKU/Barcode within the shop, auto-generates missing SKUs (`AUTO-XXXX-R###`), and commits up to 1,000 products safely in `<= 400`-operation Firestore batches.
 - **Inventory Dashboard & Reconciliation (`/inventory/dashboard`):** Single-source-of-truth view (`MAIN_WAREHOUSE`) combining physical stock, reserved quantities, available stock, incoming PO quantities, and stock valuation, plus a preview/apply **Inventory Reconciliation** utility (`InventoryReconciliationService`) to resolve snapshot vs. movement drift without overwriting valid opening stock.

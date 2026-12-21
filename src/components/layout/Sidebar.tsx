@@ -29,19 +29,19 @@ import { Button } from '@/components/ui/button';
 import { UserRole } from '@/types';
 
 const navigation = [
-  { name: 'Dashboard', href: '/dashboard', icon: LayoutDashboard, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.SITE_SUPERVISOR, UserRole.STORE_KEEPER, UserRole.QUALITY_ENGINEER, UserRole.ACCOUNTANT, UserRole.OWNER, UserRole.STAFF] },
+  { name: 'Dashboard', href: '/dashboard', icon: LayoutDashboard, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.SITE_SUPERVISOR, UserRole.STORE_KEEPER, UserRole.QUALITY_ENGINEER, UserRole.ACCOUNTANT, UserRole.OWNER, UserRole.STAFF, UserRole.DEMO] },
   { 
     name: 'Inventory', 
     icon: Package, 
-    roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.STORE_KEEPER, UserRole.ACCOUNTANT, UserRole.SITE_SUPERVISOR, UserRole.OWNER, UserRole.STAFF],
+    roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.STORE_KEEPER, UserRole.ACCOUNTANT, UserRole.SITE_SUPERVISOR, UserRole.OWNER, UserRole.STAFF, UserRole.DEMO],
     children: [
-      { name: 'Inventory Dashboard', href: '/inventory/dashboard', icon: BarChart3, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.STORE_KEEPER, UserRole.ACCOUNTANT, UserRole.OWNER, UserRole.STAFF] },
-      { name: 'Products Catalog', href: '/products', icon: Package, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.STORE_KEEPER, UserRole.OWNER, UserRole.STAFF] },
-      { name: 'Stock Management', href: '/inventory/control', icon: Box, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.STORE_KEEPER, UserRole.SITE_SUPERVISOR, UserRole.OWNER, UserRole.STAFF] },
-      { name: 'Returns', href: '/returns', icon: RotateCcw, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.STORE_KEEPER, UserRole.ACCOUNTANT, UserRole.OWNER, UserRole.STAFF] },
-      { name: 'Sales Data Import', href: '/inventory/sales-import', icon: FileSpreadsheet, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.OWNER] },
-      { name: 'Reorder Recommendations', href: '/reorder-recommendations', icon: Sparkles, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.OWNER] },
-      { name: 'Stock Audit & Movements', href: '/inventory/movements', icon: History, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.STORE_KEEPER, UserRole.OWNER] },
+      { name: 'Inventory Dashboard', href: '/inventory/dashboard', icon: BarChart3, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.STORE_KEEPER, UserRole.ACCOUNTANT, UserRole.OWNER, UserRole.STAFF, UserRole.DEMO] },
+      { name: 'Products Catalog', href: '/products', icon: Package, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.STORE_KEEPER, UserRole.OWNER, UserRole.STAFF, UserRole.DEMO] },
+      { name: 'Stock Management', href: '/inventory/control', icon: Box, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.STORE_KEEPER, UserRole.SITE_SUPERVISOR, UserRole.OWNER, UserRole.STAFF, UserRole.DEMO] },
+      { name: 'Returns', href: '/returns', icon: RotateCcw, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.STORE_KEEPER, UserRole.ACCOUNTANT, UserRole.OWNER, UserRole.STAFF, UserRole.DEMO] },
+      { name: 'Sales Data Import', href: '/inventory/sales-import', icon: FileSpreadsheet, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.OWNER, UserRole.DEMO] },
+      { name: 'Reorder Recommendations', href: '/reorder-recommendations', icon: Sparkles, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.OWNER, UserRole.DEMO] },
+      { name: 'Stock Audit & Movements', href: '/inventory/movements', icon: History, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.STORE_KEEPER, UserRole.OWNER, UserRole.DEMO] },
     ]
   },
 
@@ -49,24 +49,24 @@ const navigation = [
   { 
     name: 'Purchasing', 
     icon: ShoppingCart, 
-    roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.STORE_KEEPER, UserRole.ACCOUNTANT, UserRole.OWNER],
+    roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.STORE_KEEPER, UserRole.ACCOUNTANT, UserRole.OWNER, UserRole.DEMO],
     children: [
-      { name: 'Suppliers', href: '/vendors', icon: Truck, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.ACCOUNTANT, UserRole.OWNER] },
-      { name: 'Purchase Orders', href: '/orders', icon: ShoppingCart, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.ACCOUNTANT, UserRole.OWNER] },
+      { name: 'Suppliers', href: '/vendors', icon: Truck, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.ACCOUNTANT, UserRole.OWNER, UserRole.DEMO] },
+      { name: 'Purchase Orders', href: '/orders', icon: ShoppingCart, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.ACCOUNTANT, UserRole.OWNER, UserRole.DEMO] },
     ]
   },
   { 
     name: 'Sales & Billing', 
     icon: Receipt, 
-    roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.STORE_KEEPER, UserRole.ACCOUNTANT, UserRole.OWNER, UserRole.STAFF],
+    roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.STORE_KEEPER, UserRole.ACCOUNTANT, UserRole.OWNER, UserRole.STAFF, UserRole.DEMO],
     children: [
-      { name: 'Billing / POS', href: '/billing', icon: ShoppingCart, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.STORE_KEEPER, UserRole.OWNER, UserRole.STAFF] },
-      { name: 'Sales & Bills History', href: '/billing/history', icon: Receipt, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.STORE_KEEPER, UserRole.ACCOUNTANT, UserRole.OWNER, UserRole.STAFF] },
-      { name: 'Sales Returns', href: '/billing/returns', icon: History, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.OWNER] },
-      { name: 'Sales Reports', href: '/billing/reports', icon: BarChart3, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.ACCOUNTANT, UserRole.OWNER] },
+      { name: 'Billing / POS', href: '/billing', icon: ShoppingCart, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.STORE_KEEPER, UserRole.OWNER, UserRole.STAFF, UserRole.DEMO] },
+      { name: 'Sales & Bills History', href: '/billing/history', icon: Receipt, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.STORE_KEEPER, UserRole.ACCOUNTANT, UserRole.OWNER, UserRole.STAFF, UserRole.DEMO] },
+      { name: 'Sales Returns', href: '/billing/returns', icon: History, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.OWNER, UserRole.DEMO] },
+      { name: 'Sales Reports', href: '/billing/reports', icon: BarChart3, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.ACCOUNTANT, UserRole.OWNER, UserRole.DEMO] },
     ]
   },
-  { name: 'Reports', href: '/reports', icon: BarChart3, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.ACCOUNTANT, UserRole.OWNER] },
+  { name: 'Reports', href: '/reports', icon: BarChart3, roles: [UserRole.ADMIN, UserRole.MANAGER, UserRole.PROJECT_MANAGER, UserRole.ACCOUNTANT, UserRole.OWNER, UserRole.DEMO] },
   { 
     name: 'Admin & System', 
     icon: Settings, 
